@@ -5,6 +5,7 @@ export interface WakeMatchResult {
   matched: boolean;
   phrase?: string;
   normalizedTranscript: string;
+  remainder?: string;
 }
 
 const PHONETIC_ALIASES: Record<string, string[]> = {
@@ -111,6 +112,56 @@ export function levenshtein(a: string, b: string): number {
   return prev[b.length];
 }
 
+/**
+ * Siri / Google Assistant style One-Shot extractor:
+ * maps the matched normalized phrase word-span back to the original transcript
+ * so Vietnamese accents & casing of the trailing command stay 100% intact.
+ */
+function extractRemainder(originalTranscript: string, matchedNormPhrase: string): string | undefined {
+  const origTokens = originalTranscript.trim().split(/\s+/).filter(Boolean);
+  const normTokens = origTokens.map((t) => normalizeVietnamese(t));
+  const candWords = matchedNormPhrase.trim().split(/\s+/).filter(Boolean);
+  if (candWords.length === 0 || origTokens.length <= candWords.length) {
+    return undefined;
+  }
+
+  let endIdx = -1;
+  for (let i = 0; i <= normTokens.length - candWords.length; i++) {
+    let ok = true;
+    for (let j = 0; j < candWords.length; j++) {
+      if (normTokens[i + j] !== candWords[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      endIdx = i + candWords.length;
+      break;
+    }
+  }
+  if (endIdx < 0 || endIdx >= origTokens.length) return undefined;
+
+  let rem = origTokens.slice(endIdx).join(" ").trim();
+  // Strip leading punctuation and polite fillers ("ơi", "này", "nhé", "giúp", "hãy")
+  let changed = true;
+  while (changed && rem.length > 0) {
+    changed = false;
+    const strippedPunct = rem.replace(/^[,.:;\-!?\s]+/, "");
+    if (strippedPunct !== rem) {
+      rem = strippedPunct;
+      changed = true;
+    }
+    const strippedFiller = rem.replace(/^(ơi|này|nhé|hãy|giúp|với|ạ|nha)\b[\s,.:;\-!?]*/i, "");
+    if (strippedFiller !== rem) {
+      rem = strippedFiller;
+      changed = true;
+    }
+  }
+  rem = rem.trim();
+  if (rem.length < 2) return undefined;
+  return rem;
+}
+
 export function matchWakePhrase(
   transcript: string,
   phrases: string[]
@@ -136,7 +187,8 @@ export function matchWakePhrase(
     // 1. Direct normalized substring match against phrase & phonetic aliases
     for (const candidate of candidates) {
       if (normalizedTranscript.includes(candidate)) {
-        return { matched: true, phrase: originalPhrase, normalizedTranscript };
+        const remainder = extractRemainder(transcript, candidate);
+        return { matched: true, phrase: originalPhrase, normalizedTranscript, remainder };
       }
     }
 
@@ -149,10 +201,12 @@ export function matchWakePhrase(
       for (let i = 0; i <= words.length - winLen; i++) {
         const windowStr = words.slice(i, i + winLen).join(" ");
         if (levenshtein(windowStr, normPhrase) <= maxDist) {
+          const remainder = extractRemainder(transcript, windowStr);
           return {
             matched: true,
             phrase: originalPhrase,
-            normalizedTranscript
+            normalizedTranscript,
+            remainder
           };
         }
       }

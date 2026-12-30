@@ -1,140 +1,146 @@
-# TianJi (天机)
+# TianJi (天机) v2.6
 
-**TianJi** is a Windows desktop AI assistant and computer-use agent inspired by JARVIS and OpenAI Skydive, crafted in a **Guofeng Ink-Wash (水墨)** aesthetic — Xuan rice paper, pine-soot ink, antique bronze, celadon jade, and cinnabar seals.
+A native Windows personal AI assistant, interactive Guofeng companion, and computer-use agent inspired by **JARVIS**, **OpenAI Skydive**, **AIRI**, and **Open Interpreter**, built on a **Tauri v2 + Rust** stack and styled in **Guofeng Thủy Mặc (国风水墨 — Chinese Ink Wash Painting)**. Designed to run smoothly on **any Windows 10/11 PC** (Intel iGPU, AMD, CPU-only, or NVIDIA GPU) and work with **any LLM model** (OpenAI, Anthropic Claude, Gemini, OpenRouter, DeepSeek, Groq, Ollama, LM Studio, vLLM, reasoning models, compact local models, and text-only models).
 
-It runs silently in the background via the Windows System Tray, combines real-time voice interaction with multi-step screen and browser automation, and supports **zero-API-key local PC execution (Ollama + Whisper.cpp)** alongside **OpenAI-Compatible endpoints** and **Google Gemini API**.
+---
+
+## Architecture (Production Golden Stack)
+
+```
+┌────────────────────────────────────────────────────────────────────────────┐
+│  Tauri v2 + WebView2 Desktop Shell  (~15 MB installer · ~55–80 MB RAM)    │
+│  • Guofeng 3D Armillary Sphere (Three.js) & Xuan-Paper Scroll Drawer      │
+│  • Off-main-thread AudioWorkletNode PCM16 capture + ZCR-assisted VAD      │
+│  • 30 ms native Win32 GetCursorPos click-through hit-testing              │
+│  • System Tray, Alt+Space wake toggle, Alt+X emergency kill switch        │
+└──────────────────────────┬─────────────────────────────────────────────────┘
+                           │ Tauri IPC (invoke / events)
+┌──────────────────────────▼─────────────────────────────────────────────────┐
+│  Native Rust Core (src-tauri/src/)                                         │
+│  • win_native.rs  — Win32 SendInput, COM IUIAutomation BFS, GDI BitBlt    │
+│                     + pure-Rust Set-of-Mark [1]..[60] JPEG renderer       │
+│  • db.rs          — Embedded SQLite (WAL): memories, routines, telemetry  │
+│  • ext_bridge.rs  — Local WebSocket server (127.0.0.1:18179) for Chrome   │
+│                     MV3 Extension (+ CDP :9222 fallback)                  │
+│  • tts.rs         — Native Edge Neural TTS (Sec-MS-GEC WSS, Xiaoxiao)     │
+│  • hardware.rs    — Auto-detects CPU/RAM/GPU/VRAM for universal PC tuning   │
+│  • stt.rs         — Adaptive offline STT (`auto`): Zipformer-30M-VI CPU     │
+│                     (~46ms, 0đ) or CUDA Whisper + anti-loop hardening       │
+│  • llm.rs         — Universal LLM adapter (OpenAI-Compatible, Anthropic     │
+│                     Claude, Gemini, Ollama) with HTTP 400 auto-degrade &    │
+│                     prompt-based `<tool_call>` fallback for text-only LLMs  │
+│  • safety.rs      — Tiered command filter, kill switch & hijack guard     │
+└──────────────────────────┬─────────────────────────────────────────────────┘
+                           │ ws://127.0.0.1:18179
+┌──────────────────────────▼─────────────────────────────────────────────────┐
+│  Chrome / Edge MV3 Extension (browser-extension/)                          │
+│  • Controls your real logged-in Chrome/Edge tabs & DOM ([data-tj-id])     │
+│  • Focus-free YouTube HTML5 <video> / .ytp-next-button playback control   │
+└────────────────────────────────────────────────────────────────────────────┘
+```
 
 ---
 
 ## Key Features
 
-### Visual Identity & 3D Overlay
-- **3D WebGL Armillary Sphere (`Hồn Thiên Nghi`):** Built with Three.js — rotating bronze Bagua rings, celadon jade orbits, central cinnabar `天机` seal, and reactive ink/gold/incense particles that respond to voice amplitude and pointer tilt. Automatically pauses rendering when hidden to the tray.
-- **3D Unfurling Xuan-Paper Scroll (`TianJi Quyển`):** Perspective-tilted control drawer with rosewood/bronze scroll rollers, swaying cinnabar silk tassel, subtle ink-wash mountain backdrop, and ink-bleed button ripples.
-- **Typography Pairing:** `Ma Shan Zheng` brush calligraphy for cinnabar seals (`天机`, `卷`, `印`, `水墨`, `封`), `Noto Serif` + `Noto Serif SC` for editorial headings and classical Chinese replies, `Be Vietnam Pro` for crisp Vietnamese UI controls, and `Cascadia Mono` / `Consolas` for commands.
-- **Click-Through Screen Overlays:** Fullscreen transparent canvas projecting 3D-tilted Spirit Array highlights onto screen targets and stamping a crimson `封` seal when the emergency kill-switch is triggered.
-
-### Hybrid AI Providers
-Switch providers at any time from **Linh Thạch (Settings)** or the **System Tray → AI Provider** menu:
-- **Local PC (Ollama · Zero API Key):** Auto-starts `ollama serve` in the background, scans installed models, supports Function Calling, strips `<think>...</think>` reasoning blocks, and pairs `qwen2.5:3b` (fast tool routing) with `qwen2.5vl:3b` (local Vision fallback).
-- **OpenAI-Compatible / Self-Hosted Server:** Connects to any `/v1/chat/completions` endpoint (LM Studio, vLLM, llama.cpp, LiteLLM, DeepSeek, OpenAI, or private servers) with optional Vision (`image_url`) and SSE streaming (`stream: true`).
-- **Google Gemini API:** Supports **Gemini Live (`gemini-live-1`, `v1beta` WebRTC)** via main-process ephemeral tokens (API key never exposed to the renderer) and **Gemini 3.5 Flash / 3.5 Flash Lite** for Vision turns, translation, and fast speech recognition.
-
-### Voice Pipeline (Vietnamese In · Classical Chinese Out)
-- **Offline Wake-Word Detection:** Hands-free detection for **`"Tiểu Cơ"`** and **`"Tiểu Linh"`** (customizable up to 12 phrases with diacritic-insensitive phonetic matching) while idle.
-- **Flexible Speech-to-Text (`STT`):**
-  - **Gemini 3.5 Flash Lite (`gemini_flash`):** Fast, high-accuracy Vietnamese + mixed English transcription for awakened commands (idle wake listening stays 100% offline).
-  - **Native `whisper-server.exe` (OpenBLAS CPU):** Switchable between `ggml-small-q5_1.bin` (fast ~1.5–1.9s), `ggml-large-v3-turbo-q5_0.bin` (highest accuracy), and `ggml-PhoWhisper-small.bin` (Vietnamese-specialized).
-  - **Browser WASM Fallback:** Automatically falls back to `@huggingface/transformers` if native STT binaries are absent.
-  - **Audio & Hallucination Guard:** Linear-interpolation resampling to 16 kHz, DC-offset removal, silence trimming, peak normalization, and n-gram repetition-loop filtering.
-- **Streaming Neural TTS (Female Voices Only):** Defaults to Microsoft **`Xiaoxiao (Natural) (Mainland)`** (`zh-CN-XiaoxiaoNeural`) in **`guofeng_zh`** mode — TianJi replies in classical Chinese spoken by Xiaoxiao while displaying a Vietnamese subtitle (`Dịch: ...`) beneath the message. SSE streaming emits sentences before `||VI||` so speech starts immediately without reading the subtitle.
-- **Barge-In Interruption:** Speaking loudly while TianJi is talking immediately stops TTS playback and switches back to listening.
-
-### Skydive Computer-Use Engine
-- **Persistent DPI-Aware Automation Daemon (`winAgent.ts`):** Keeps a single `PER_MONITOR_AWARE_V2` PowerShell/C# process alive for 1:1 physical pixel accuracy across display scaling (125% / 150%) and ~9–85 ms execution latency.
-- **Set-of-Mark (`[1]..[60]`):** Walks visible interactive UI Automation controls via BFS, draws numbered crimson badges directly onto a compressed JPEG screenshot, and enables reliable `click_element` / `type_into_element` actions instead of blind pixel guessing.
-- **10-Step `Observe → Act → Verify` Loop:** Re-captures annotated screenshots after every GUI action so the Vision agent can verify state changes and recover automatically, streaming step progress to the drawer.
-- **Chrome DevTools Protocol (CDP) Browser Automation:** Zero-dependency native `WebSocket` client (`127.0.0.1:9222`) for direct DOM reading, clicking, typing, and navigation inside an isolated debug Chrome/Edge profile.
-- **Direct YouTube Playback:** `play_youtube` resolves and opens the top matching `watch?v=...` video directly (and `open_url` auto-redirects `youtube.com/results?search_query=...` URLs into direct playback).
-
-### Long-Term Memory, Fast-Path Routines & Observability
-- **Persistent Memory (`%APPDATA%\TianJi\memory.json`):** Stores user preferences, habits, and project facts injected into system prompts automatically.
-- **Zero-Latency Routines:** Preloaded macros execute instantaneously without waiting for an LLM round-trip:
-  - *"vào chế độ làm việc"* — Opens VS Code, Chrome, and plays focus music.
-  - *"vào chế độ thư giãn"* — Lowers volume slightly and plays calming classical music.
-  - *"dọn gọn màn hình"* — Minimizes all windows (`Win+D`).
-- **Telemetry (`%APPDATA%\TianJi\metrics.jsonl`):** Records per-turn `sttMs`, `llmMs`, `toolCount`, and `totalMs`, displayed in a compact live strip inside the chat panel.
-
----
-
-## Tool Reference (24 Built-in Tools)
-
-| Category | Tools |
-| :--- | :--- |
-| **System & Files** | `get_system_info`, `open_application`, `open_url`, `manage_window`, `set_volume`, `clipboard_tool`, `search_files`, `run_safe_command` |
-| **Media & YouTube** | `play_youtube`, `media_control` |
-| **Skydive GUI & Vision** | `capture_screen_context`, `click_element`, `type_into_element`, `highlight_screen_region`, `mouse_action`, `keyboard_action` |
-| **Web Browser (CDP)** | `browser_navigate`, `browser_read_page`, `browser_click`, `browser_type` |
-| **Memory & Routines** | `remember_fact`, `recall_memory`, `save_routine`, `run_routine` |
-
----
-
-## Safety Controls & Shortcuts
-
-| Shortcut / Mechanism | Behavior |
-| :--- | :--- |
-| `Alt+Space` | Awaken or rest TianJi (also accessible via System Tray click) |
-| `Alt+X` / `Ctrl+Shift+X` | **Emergency Kill-Switch** — halts all active mouse/keyboard automation immediately |
-| **Physical Mouse-Hijack Guard** | Automatically pauses automation if the user moves the physical mouse |
-| **Command Classification** | Tiered PowerShell execution: `safe` (read-only), `confirm` (requires approval seal modal), and `blocked` (destructive/credential access denied) |
-| **Audit Logging** | Tool executions and errors are logged to `%APPDATA%\TianJi\actions.log` |
+- **Ultra-Lightweight Native Desktop Shell** — Migrated from Electron to **Tauri v2 (Rust + WebView2)** with full transparent click-through overlay, global shortcuts (`Alt+Space`, `Alt+X`, `Ctrl+Shift+X`), single-instance lock, and Windows autostart.
+- **Native Windows Actuation (Zero PowerShell Daemon)** — Pure-Rust Win32 `SendInput` (full Vietnamese/Chinese Unicode typing), `EnumWindows` / `SetForegroundWindow`, Win32 Unicode clipboard, Start Menu / Desktop `.lnk` app launcher, GDI `BitBlt` screen capture, and COM `IUIAutomation` Set-of-Mark (`[1]`–`[60]`) annotation.
+- **Real Browser Automation (Chrome/Edge MV3 Extension)** — Connects directly to your logged-in browser via `ws://127.0.0.1:18179` for reliable YouTube playback control (`next_track`, `play_pause`, `mute_video`, `seek_forward`, `seek_backward`, `fullscreen`), tab management, and React/Vue-safe DOM clicking & typing.
+- **Embedded SQLite Persistence** — Stores long-term memories, multi-step routines (`work_mode`, `relax_mode`, `clean_desktop`), latency telemetry, and tool audit logs in `%APPDATA%\TianJi\tianji.db` (WAL mode). Auto-migrates legacy `memory.json` and remains 100% compatible with `config.json`.
+- **Siri / Copilot / Google Assistant Architecture**:
+  - **Tier-1 On-Device Intent Router (`intents.rs`)** — Resolves clock/date, volume, YouTube playback, media transport, browser tabs, app launching, show desktop, and system info in `<1ms` with zero LLM tokens and zero hallucination.
+  - **One-Shot Wake Commands** — Say `"Tiểu Cơ, mở bài Có Mình Và Ta remix"` or `"Tiểu Linh ơi đóng tab YouTube"` in a single breath to execute instantly without waiting for a greeting.
+  - **Auto Media Ducking** — Pauses playing YouTube/music via WinRT GSMTC while listening for commands and resumes automatically afterward if the command wasn't a new media action.
+  - **Copilot Context Grounding & ASR Self-Healing** — Auto-attaches clipboard previews when referenced and heals minor Vietnamese phonetic slips (`"cờ rôm"` → `Chrome`, `"du túp"` → `YouTube`, `"vê ét cốt"` → `VS Code`).
+- **Hardware-Adaptive Free Offline Voice (`sttModel: "auto"`)**:
+  - Auto-profiles CPU threads, RAM, GPU vendor, and VRAM on startup.
+  - Uses **Zipformer-30M-RNNT-6000h** (~46ms on any CPU, zero GPU needed, zero hallucination) by default, upgrading automatically to CUDA `whisper-server.exe` when an NVIDIA GPU with ≥2 GB VRAM is present (with automatic GPU→CPU fallback).
+  - Hardened `whisper-server.exe` anti-loop decoding flags (`-mc 0 -et 2.2 -nth 0.6 -nf`) plus punctuation-stripped n-gram, unique-word ratio, and bigram flood filters.
+  - Includes a 1-click universal CPU STT bootstrapper (~45 MB: `sherpa-onnx` MT runtime + `Zipformer-30M-VI` + `Silero VAD v5`).
+  - Wake phrases (`"Tiểu Cơ"`, `"Tiểu Linh"`, customizable) via native Rust WASAPI `cpal` + RNNoise + Silero VAD v5.
+  - Native Rust **Microsoft Edge Neural TTS** defaulting to **Xiaoxiao (Natural) (Mainland)** (`zh-CN-XiaoxiaoNeural`, female voices only) with strict Pure Chinese (`guofeng_zh`) audio lock and `||VI||` subtitle separation.
+- **Universal LLM Compatibility** — Supports **Anthropic Claude** (native Messages API), **OpenAI-Compatible** with 1-click presets (**OpenAI, OpenRouter, DeepSeek, Groq, LM Studio, Ollama, vLLM**), **Local PC (Ollama)**, and **Google Gemini** (configurable model + 404 fallback). Automatically handles reasoning models (`o1`/`o3`/`DeepSeek-R1`/`QwQ`), prunes toolsets to 12 core tools for compact `≤4B` models, degrades gracefully on HTTP 400/422 (`temperature`, `tool_choice`, `stream`, `vision`), and falls back to **universal prompt-based `<tool_call>` JSON execution** for models without native function calling.
 
 ---
 
 ## Project Structure
 
-```text
+```
 tianji/
-├── build/                      # Generated Windows app icons (icon.png, icon.ico)
-├── scripts/                    # Electron launcher, icon generator, ORT WASM asset copier
+├── src-tauri/              # Tauri v2 + Rust backend
+│   ├── src/
+│   │   ├── config.rs       # config.json persistence & female voice allowlist
+│   │   ├── db.rs           # Embedded SQLite WAL (memories, routines, telemetry)
+│   │   ├── ext_bridge.rs   # Chrome MV3 Extension WS server (:18179) + CDP fallback
+│   │   ├── llm.rs          # Hybrid LLM router, SSE streaming & intent guard
+│   │   ├── safety.rs       # Command classifier, kill switch & confirm broker
+│   │   ├── stt.rs          # whisper-server.exe + Gemini 3.5 Flash Lite STT
+│   │   ├── tools.rs        # 25 Windows & browser tool implementations
+│   │   ├── tts.rs          # Native Edge Neural TTS (Sec-MS-GEC + WSS)
+│   │   ├── win_native.rs   # Win32 SendInput, UIA BFS, GDI Set-of-Mark
+│   │   └── youtube.rs      # Direct YouTube search HTML parser
+│   └── tauri.conf.json
+├── browser-extension/      # Chrome / Edge Manifest V3 bridge
 ├── src/
-│   ├── main/                   # Electron main process, tray, IPC, winAgent, CDP, STT, LLM clients
-│   ├── preload/                # Context-isolated IPC bridge (window.tianji)
-│   ├── renderer/               # Three.js 3D orb, scroll drawer UI, TTS player, wake listener
-│   └── shared/                 # Pure TS types, wake matcher, reply parser, STT filter, router
-├── tests/                      # Node unit test suite (tests/core.test.mjs)
-├── package.json
-├── tsconfig.json
-└── vite.config.ts
+│   ├── renderer/           # Guofeng Thủy Mặc 3D frontend + AudioWorklet + tauriBridge
+│   └── shared/             # Shared TypeScript utilities & types
+└── tests/core.test.mjs     # Shared JS unit tests
 ```
 
 ---
 
-## Installation (Windows Release)
-
-1. Run the packaged NSIS installer:
-   ```text
-   release\TianJi Setup 0.1.0.exe
-   ```
-   *(If updating an existing installation, quit **TianJi** from the System Tray first.)*
-2. Launch **TianJi** from the Desktop or Start Menu shortcut. It stays tucked in the System Tray with optional auto-start on Windows login.
-3. Click `卷` (or press `Alt+Space`) to open **TianJi Quyển** and configure your preferred AI provider, Skydive mode, STT model, and wake phrases under **Linh Thạch**.
-
-### Local Runtime Data Paths
-- **Config:** `%APPDATA%\TianJi\config.json`
-- **Memory & Routines:** `%APPDATA%\TianJi\memory.json`
-- **Native STT Binaries & Models:** `%APPDATA%\TianJi\stt\`
-- **Telemetry & Audit Logs:** `%APPDATA%\TianJi\metrics.jsonl`, `%APPDATA%\TianJi\actions.log`
-- **Isolated CDP Browser Profile:** `%APPDATA%\TianJi\chrome-profile\`
-
----
-
-## Development & Build
-
-> **Windows PowerShell note:** If PowerShell execution policy blocks `.ps1` shims, use `npm.cmd` and `npx.cmd`.
+## Setup & Development
 
 ### Prerequisites
-- Windows 10/11 (x64)
-- Node.js 22+ (tested on Node v24)
-- Optional: [Ollama](https://ollama.com/) for local LLM/Vision (`qwen2.5:3b`, `qwen2.5vl:3b`)
-- Optional: `whisper-server.exe` + GGML models in `%APPDATA%\TianJi\stt\` for native offline STT
+- Windows 10/11 with WebView2 Runtime
+- Rust (`stable-x86_64-pc-windows-msvc`) + MSVC Build Tools
+- Node.js 20+
 
 ### Commands
+
 ```powershell
-npm.cmd install        # Install dependencies
-npm.cmd start          # Build and launch TianJi in dev mode
-npm.cmd run typecheck  # TypeScript static type check
-npm.cmd test           # Bundle modules and run unit tests (node --test)
-npm.cmd run build      # Build main, preload, and renderer bundles
-npm.cmd run release    # Generate icons, build bundles, and package NSIS installer
+# Install frontend & Tauri CLI dependencies
+npm.cmd install
+
+# Type-check & run shared JS unit tests
+npm.cmd run typecheck
+npm.cmd run test:shared
+
+# Run Rust unit tests
+npm.cmd run test:rust
+
+# Run in development mode
+npm.cmd run dev
+
+# Build production NSIS installer (~15 MB)
+npm.cmd run build
 ```
 
-### Environment Variables (Optional)
-- `GEMINI_API_KEY`: Alternative to saving a Gemini API key in **Linh Thạch**.
-- `OPENAI_API_KEY`: Alternative to saving an OpenAI-Compatible API key in **Linh Thạch**.
+The installer is output to:
+`src-tauri\target\release\bundle\nsis\TianJi_2.0.0_x64-setup.exe`
+
+### Chrome / Edge Extension Setup (Recommended)
+1. Open `chrome://extensions` (or `edge://extensions`).
+2. Enable **Developer mode**.
+3. Click **Load unpacked** and select the `browser-extension/` folder (also accessible via **Linh Thạch → Cài Extension Chrome** inside TianJi).
+
+---
+
+## Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Alt + Space` | Toggle listening / wake assistant |
+| `Alt + X` / `Ctrl + Shift + X` | Emergency Kill Switch (*Phong Ấn*) |
+
+---
+
+## Safety Model
+- **Three-tier command classification**: `safe` (auto-run read-only queries), `confirm` (requires approval via the *Ấn Thẩm Duyệt* modal), and `blocked` (destructive disk/registry/credential commands refused).
+- **Physical cursor hijack guard**: Automatically trips the kill switch if the user moves the mouse significantly during automated clicks.
+- **Zero key exposure**: API keys remain local in `%APPDATA%\TianJi\config.json` and are masked in all UI views.
 
 ---
 
 ## License
-
-Private project.
+Private / Personal Project.

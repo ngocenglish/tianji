@@ -3,6 +3,10 @@ import { defineConfig } from "vite";
 export default defineConfig({
   root: "src/renderer",
   base: "./",
+  server: {
+    port: 1420,
+    strictPort: true
+  },
   worker: {
     format: "es"
   },

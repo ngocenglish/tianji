@@ -19,9 +19,11 @@
     <!-- Hidden audio playback element for Gemini Live WebRTC remote stream -->
     <audio id="remote-audio" autoplay playsinline></audio>
 
-    <!-- Floating Draggable 3D Armillary Sphere Orb (Hồn Thiên Nghi Thủy Mặc) -->
-    <div id="orb-container" class="interactive-zone" title="Kéo để di chuyển · Nhấp để đánh thức / tạm nghỉ (Alt+Space)">
-      <canvas id="astrolabe-canvas" width="292" height="292"></canvas>
+    <!-- Floating Draggable Interactive Companion Stage (AIRI-style Guofeng Maiden / VRM 3D / Armillary Orb) -->
+    <div id="orb-container" class="interactive-zone mode-maiden" title="Kéo để di chuyển · Nhấp để đánh thức / tạm nghỉ (Alt+Space)">
+      <canvas id="maiden-canvas" width="440" height="550"></canvas>
+      <canvas id="vrm-canvas" class="hidden" width="440" height="550"></canvas>
+      <canvas id="astrolabe-canvas" class="hidden" width="292" height="292"></canvas>
       <div id="orb-status-pill">
         <span id="orb-status-dot"></span>
         <span id="orb-status-label">TĨNH TỌA</span>
@@ -154,7 +156,8 @@
               <select id="select-llm-provider">
                 <option value="local_pc">PC Cục bộ (Ollama · 0đ, không cần API Key)</option>
                 <option value="gemini" selected>Gemini API (Live WebRTC + Flash)</option>
-                <option value="openai_compatible">OpenAI-Compatible / Server tự build (vLLM, LM Studio, OpenAI...)</option>
+                <option value="openai_compatible">OpenAI-Compatible (OpenAI, OpenRouter, DeepSeek, Groq, LM Studio, Ollama, vLLM...)</option>
+                <option value="anthropic">Anthropic Claude (Messages API · Sonnet / Haiku / Opus)</option>
               </select>
             </div>
 
@@ -182,6 +185,14 @@
             </div>
 
             <div id="gemini-settings-group" class="field-group">
+              <label for="input-gemini-model">Model Gemini (mặc định gemini-3.5-flash)</label>
+              <input
+                id="input-gemini-model"
+                type="text"
+                value="gemini-3.5-flash"
+                placeholder="gemini-3.5-flash, gemini-2.5-flash, gemini-2.5-pro..."
+                autocomplete="off"
+              />
               <label for="input-api-key">Gemini API Key (Linh Thạch)</label>
               <div class="key-status" id="api-key-status">Chưa nạp khóa</div>
               <div class="input-with-btn">
@@ -196,6 +207,17 @@
             </div>
 
             <div id="openai-settings-group" class="field-group hidden">
+              <label>Chọn nhanh nhà cung cấp (1 chạm)</label>
+              <div class="preset-chips" id="openai-preset-chips">
+                <button type="button" class="chip-btn" data-url="https://api.openai.com/v1" data-model="gpt-4o-mini">OpenAI</button>
+                <button type="button" class="chip-btn" data-url="https://openrouter.ai/api/v1" data-model="openai/gpt-4o-mini">OpenRouter</button>
+                <button type="button" class="chip-btn" data-url="https://api.deepseek.com/v1" data-model="deepseek-chat">DeepSeek</button>
+                <button type="button" class="chip-btn" data-url="https://api.groq.com/openai/v1" data-model="llama-3.3-70b-versatile">Groq</button>
+                <button type="button" class="chip-btn" data-url="http://127.0.0.1:1234/v1" data-model="local-model">LM Studio</button>
+                <button type="button" class="chip-btn" data-url="http://127.0.0.1:11434/v1" data-model="qwen2.5:7b">Ollama</button>
+                <button type="button" class="chip-btn" data-url="http://127.0.0.1:8000/v1" data-model="default">vLLM</button>
+              </div>
+
               <label for="input-openai-url">Base URL (chuẩn OpenAI /v1)</label>
               <input
                 id="input-openai-url"
@@ -239,6 +261,45 @@
               <button id="btn-test-openai" class="pill-btn active-jade" type="button">Kiểm tra kết nối LLM</button>
             </div>
 
+            <div id="anthropic-settings-group" class="field-group hidden">
+              <label for="input-anthropic-url">Anthropic Base URL</label>
+              <input
+                id="input-anthropic-url"
+                type="text"
+                value="https://api.anthropic.com"
+                placeholder="https://api.anthropic.com"
+                autocomplete="off"
+              />
+
+              <label for="input-anthropic-model">Model Claude</label>
+              <input
+                id="input-anthropic-model"
+                type="text"
+                value="claude-sonnet-4-5"
+                placeholder="claude-sonnet-4-5, claude-3-5-haiku-latest..."
+                autocomplete="off"
+              />
+
+              <label for="input-anthropic-key">Anthropic API Key</label>
+              <div class="key-status" id="anthropic-key-status">Chưa nạp khóa</div>
+              <div class="input-with-btn">
+                <input
+                  id="input-anthropic-key"
+                  type="password"
+                  placeholder="sk-ant-... (hoặc biến ANTHROPIC_API_KEY)"
+                  autocomplete="off"
+                />
+                <button id="btn-clear-anthropic-key" class="pill-btn" type="button">Xóa</button>
+              </div>
+
+              <label class="toggle-row">
+                <input id="toggle-anthropic-vision" type="checkbox" checked />
+                <span>Model hỗ trợ nhìn ảnh màn hình (Claude Vision)</span>
+              </label>
+
+              <button id="btn-test-anthropic" class="pill-btn active-jade" type="button">Kiểm tra kết nối Claude</button>
+            </div>
+
             <div class="field-group">
               <label for="select-skydive-mode">Chế độ Skydive (Nhìn màn hình & tự bấm đa bước)</label>
               <select id="select-skydive-mode">
@@ -250,19 +311,54 @@
             </div>
 
             <div class="field-group">
-              <label for="select-stt-model">Mô hình nghe giọng nói (STT cục bộ)</label>
+              <label for="select-stt-model">Mô hình nghe giọng nói (STT tiếng Việt · tự thích ứng máy)</label>
               <select id="select-stt-model">
-                <option value="gemini_flash" selected>Siêu nhanh & chuẩn (~1.6s) — Gemini 3.5 Flash Lite (Wake offline 0đ)</option>
-                <option value="fast_small">Nhanh cục bộ (~1.5s) — Whisper Small Q5</option>
-                <option value="accurate_turbo">Chuẩn nhất cục bộ (~7s) — Large-v3-Turbo</option>
-                <option value="phowhisper">Thuần Việt cục bộ (~1.8s) — PhoWhisper Small</option>
+                <option value="auto" selected>Tự động theo cấu hình máy (0đ offline · Khuyên dùng mọi PC)</option>
+                <option value="zipformer_vi">Zipformer 6000h Việt Nam (0đ CPU ~46ms, chống lặp 100%)</option>
+                <option value="accurate_turbo">Whisper Large-v3-Turbo (GPU NVIDIA nếu có / CPU · 0đ)</option>
+                <option value="fast_small">Whisper Small Q5 (0đ offline)</option>
+                <option value="phowhisper">VinAI PhoWhisper Small (0đ offline)</option>
+                <option value="gemini_flash">Gemini 3.5 Flash Lite (Cloud API)</option>
               </select>
+              <div class="key-status" id="hardware-profile-status">Đang quét cấu hình phần cứng...</div>
+              <button id="btn-install-universal-stt" class="pill-btn active-jade" type="button">Tải gói giọng nói phổ thông (~45 MB · mọi PC)</button>
             </div>
 
             <div class="field-group">
-              <label>Trí nhớ, Thói quen & Trình duyệt Skydive (CDP)</label>
-              <div class="key-status" id="memory-cdp-status">Đang tải thông tin trí nhớ & CDP...</div>
-              <button id="btn-launch-cdp" class="pill-btn" type="button">Mở Chrome chế độ Skydive (CDP)</button>
+              <label for="select-mic-device">Thiết bị Micro đầu vào</label>
+              <div class="input-with-btn">
+                <select id="select-mic-device">
+                  <option value="">Mặc định Windows</option>
+                </select>
+                <button id="btn-refresh-mics" class="pill-btn" type="button">Quét</button>
+              </div>
+              <label class="toggle-row">
+                <input id="toggle-neural-audio-filter" type="checkbox" checked />
+                <span>Lọc tạp âm AI (Biquad + RNNoise + Silero VAD v5)</span>
+              </label>
+            </div>
+
+            <div class="field-group">
+              <label>Trí nhớ, Thói quen & Trình duyệt Skydive (Extension / CDP)</label>
+              <div class="key-status" id="memory-cdp-status">Đang tải thông tin trí nhớ & trình duyệt...</div>
+              <div class="input-with-btn">
+                <button id="btn-open-extension" class="pill-btn active-jade" type="button">Cài Extension (Edge / Chrome)</button>
+                <button id="btn-launch-cdp" class="pill-btn" type="button">Chrome CDP</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="select-avatar-mode">Hình thái nhân vật ảo (AIRI Companion)</label>
+              <select id="select-avatar-mode">
+                <option value="maiden_25d" selected>Tiên Nữ Cổ Phong Thủy Mặc (2.5D tương tác)</option>
+                <option value="vrm_3d">Nhân vật 3D VRM (tự nạp file .vrm)</option>
+                <option value="orb_3d">Thiên Cơ Tinh Bàn (3D Armillary Orb)</option>
+              </select>
+              <div class="input-with-btn" style="margin-top:6px;">
+                <input id="input-vrm-file" type="file" accept=".vrm" style="display:none;" />
+                <button id="btn-load-vrm" class="pill-btn" type="button">Nạp nhân vật 3D (.vrm)</button>
+                <span id="vrm-file-status" class="key-status" style="margin:0;align-self:center;">Mặc định: Tiên Nữ</span>
+              </div>
             </div>
 
             <div class="field-group">

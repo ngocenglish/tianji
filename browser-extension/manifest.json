@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "TianJi Skydive Bridge (天机)",
+  "version": "2.0.0",
+  "description": "Real-time DOM & YouTube control bridge connecting Chrome/Edge directly to TianJi Desktop Assistant (ws://127.0.0.1:18179).",
+  "permissions": ["tabs", "scripting", "activeTab", "alarms"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  }
+}

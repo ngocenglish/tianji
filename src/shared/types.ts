@@ -11,11 +11,31 @@ export type ThinkingLevel = "minimal" | "low" | "medium";
 
 export type VoiceStyle = "guofeng_vi" | "guofeng_bilingual" | "guofeng_zh";
 
-export type LlmProvider = "local_pc" | "gemini" | "openai_compatible";
+export type LlmProvider = "local_pc" | "gemini" | "openai_compatible" | "anthropic";
 
 export type SkydiveMode = "auto" | "gemini_vision" | "local_vision" | "off";
 
-export type SttModelPref = "fast_small" | "accurate_turbo" | "phowhisper" | "gemini_flash";
+export type SttModelPref =
+  | "auto"
+  | "zipformer_vi"
+  | "fast_small"
+  | "accurate_turbo"
+  | "phowhisper"
+  | "gemini_flash";
+
+export interface HardwareProfile {
+  cpuThreads: number;
+  ramTotalGb: number;
+  gpuName: string;
+  gpuVendor: string;
+  vramMb: number;
+  hasNvidiaCuda: boolean;
+  recommendedThreads: number;
+  recommendedStt: string;
+  summary: string;
+}
+
+export type AvatarMode = "maiden_25d" | "vrm_3d" | "orb_3d";
 
 export interface TelemetrySummary {
   turns: number;
@@ -33,6 +53,7 @@ export interface MemoryOverview {
   routineNames: string[];
   cdpConnected: boolean;
   cdpUrl?: string;
+  extensionConnected?: boolean;
 }
 
 export interface LocalOllamaStatus {
@@ -66,14 +87,23 @@ export interface TianjiConfig {
   skydiveMode: SkydiveMode;
   localVisionModel: string;
   sttModel: SttModelPref;
+  micDeviceId: string;
+  neuralAudioFilter: boolean;
+  avatarMode: AvatarMode;
   hasApiKey: boolean;
   maskedApiKey: string;
+  geminiModel?: string;
   openaiBaseUrl: string;
   hasOpenaiApiKey: boolean;
   maskedOpenaiApiKey: string;
   openaiModel: string;
   openaiSupportsTools: boolean;
   openaiSupportsVision: boolean;
+  anthropicBaseUrl?: string;
+  hasAnthropicApiKey?: boolean;
+  maskedAnthropicApiKey?: string;
+  anthropicModel?: string;
+  anthropicSupportsVision?: boolean;
   voice: string;
   voiceStyle: VoiceStyle;
   etherealVoiceEffect: boolean;
@@ -98,14 +128,23 @@ export interface TianjiConfigUpdate {
   skydiveMode?: SkydiveMode;
   localVisionModel?: string;
   sttModel?: SttModelPref;
+  micDeviceId?: string;
+  neuralAudioFilter?: boolean;
+  avatarMode?: AvatarMode;
   apiKey?: string;
   clearApiKey?: boolean;
+  geminiModel?: string;
   openaiBaseUrl?: string;
   openaiApiKey?: string;
   clearOpenaiApiKey?: boolean;
   openaiModel?: string;
   openaiSupportsTools?: boolean;
   openaiSupportsVision?: boolean;
+  anthropicBaseUrl?: string;
+  anthropicApiKey?: string;
+  clearAnthropicApiKey?: boolean;
+  anthropicModel?: string;
+  anthropicSupportsVision?: boolean;
   voice?: string;
   voiceStyle?: VoiceStyle;
   etherealVoiceEffect?: boolean;
@@ -185,7 +224,30 @@ export interface LocalSttStatus {
   running: boolean;
   engine: string;
   modelName?: string;
+  vadAvailable?: boolean;
+  rnnoiseAvailable?: boolean;
   message: string;
+}
+
+export interface VadChunkResult {
+  available: boolean;
+  inSpeech: boolean;
+  vadProb: number;
+  denoisedRms: number;
+  segmentPcm16Base64?: string;
+}
+
+export interface AudioInputDevice {
+  id: string;
+  label: string;
+  isDefault: boolean;
+}
+
+export interface SttUtteranceEvent {
+  mode: string;
+  text: string;
+  engine: string;
+  sttMs: number;
 }
 
 export interface LocalSttResult {
@@ -197,6 +259,8 @@ export interface TextCommandFallbackResult {
   reply: string;
   viSubtitle?: string;
   toolsExecuted: string[];
+  emotion?: string;
+  alreadySpoken?: boolean;
 }
 
 export interface TianjiBridge {
@@ -208,9 +272,24 @@ export interface TianjiBridge {
   sendTextCommandFallback(text: string, includeScreen?: boolean): Promise<TextCommandFallbackResult>;
   translateToVietnamese(zhText: string): Promise<string>;
   testOpenAIConnection(): Promise<OpenAITestResult>;
+  testAnthropicConnection?(): Promise<OpenAITestResult>;
+  getHardwareProfile?(): Promise<HardwareProfile>;
+  installUniversalStt?(): Promise<{ ok: boolean; message: string }>;
+  onSttInstallProgress?(callback: (msg: string) => void): () => void;
   getLocalOllamaStatus(): Promise<LocalOllamaStatus>;
   testLocalOllamaConnection(): Promise<OpenAITestResult>;
   getLocalSttStatus(): Promise<LocalSttStatus>;
+  pushAudioVadFrame?(samples: Float32Array, mode: "wake" | "command"): Promise<VadChunkResult>;
+  resetAudioVad?(mode: "wake" | "command"): Promise<void>;
+  listAudioInputs?(): Promise<AudioInputDevice[]>;
+  startNativeAudio?(mode: "off" | "wake" | "command" | "ptt", deviceName?: string): Promise<void>;
+  stopNativeAudio?(): Promise<void>;
+  setAudioMode?(mode: "off" | "wake" | "command" | "ptt"): Promise<void>;
+  setTtsSpeaking?(speaking: boolean): Promise<void>;
+  duckMedia?(): Promise<boolean>;
+  restoreMedia?(resume: boolean): Promise<void>;
+  onAudioAmplitude?(callback: (level: number) => void): () => void;
+  onSttUtterance?(callback: (ev: SttUtteranceEvent) => void): () => void;
   transcribeLocalAudio(
     samples: Float32Array,
     mode: "wake" | "command",
@@ -219,6 +298,7 @@ export interface TianjiBridge {
   getTelemetrySummary(): Promise<TelemetrySummary>;
   getMemoryOverview(): Promise<MemoryOverview>;
   launchDebugBrowser(): Promise<{ ok: boolean; message: string }>;
+  openExtensionFolder?: () => Promise<{ ok: boolean; message: string }>;
   resetChatHistory(): Promise<void>;
   captureScreenFrame(maxBytes?: number): Promise<ScreenFrameResult>;
   executeTool(name: string, args: Record<string, unknown>): Promise<ToolExecutionResult>;

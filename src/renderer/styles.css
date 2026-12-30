@@ -118,6 +118,21 @@ textarea {
   transform: scale(0.98);
 }
 
+#orb-container.mode-maiden,
+#orb-container.mode-vrm {
+  width: 220px;
+  height: 275px;
+  bottom: 36px;
+}
+
+#maiden-canvas,
+#vrm-canvas {
+  width: 220px;
+  height: 275px;
+  display: block;
+  pointer-events: none;
+}
+
 #astrolabe-canvas {
   width: 146px;
   height: 146px;
@@ -599,6 +614,31 @@ textarea {
   border-color: var(--bronze);
   color: var(--ink);
   background: var(--paper-elevated);
+}
+
+.preset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+.chip-btn {
+  padding: 3px 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border-radius: 999px;
+  border: 1px solid rgba(46, 129, 128, 0.45);
+  background: rgba(255, 252, 246, 0.85);
+  color: var(--celadon-dark);
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
+}
+
+.chip-btn:hover {
+  background: var(--celadon-soft);
+  border-color: var(--celadon);
+  transform: translateY(-1px);
 }
 
 .safety-banner {

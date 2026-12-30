@@ -1,5 +1,7 @@
+import "./tauriBridge";
 import type {
   AssistantState,
+  AvatarMode,
   ConfirmationRequest,
   LlmProvider,
   SkydiveMode,
@@ -18,6 +20,7 @@ import {
   parseWakePhrases
 } from "../shared/wakeMatcher";
 import { Armillary3DOrb } from "./armillary3d";
+import { GuofengAvatarStage } from "./guofengAvatar";
 import { TianjiLiveClient, type TranscriptEntry } from "./liveClient";
 import { OverlayCanvas } from "./overlayCanvas";
 import { sfx } from "./sfx";
@@ -47,6 +50,12 @@ const STATE_LABELS: Record<AssistantState, string> = {
 // Elements
 const overlayCanvasEl = document.getElementById("overlay-canvas") as HTMLCanvasElement;
 const astrolabeCanvasEl = document.getElementById("astrolabe-canvas") as HTMLCanvasElement;
+const maidenCanvasEl = document.getElementById("maiden-canvas") as HTMLCanvasElement | null;
+const vrmCanvasEl = document.getElementById("vrm-canvas") as HTMLCanvasElement | null;
+const selectAvatarMode = document.getElementById("select-avatar-mode") as HTMLSelectElement | null;
+const inputVrmFile = document.getElementById("input-vrm-file") as HTMLInputElement | null;
+const btnLoadVrm = document.getElementById("btn-load-vrm") as HTMLButtonElement | null;
+const vrmFileStatus = document.getElementById("vrm-file-status") as HTMLSpanElement | null;
 const remoteAudioEl = document.getElementById("remote-audio") as HTMLAudioElement;
 const orbContainer = document.getElementById("orb-container") as HTMLDivElement;
 const orbStatusDot = document.getElementById("orb-status-dot") as HTMLSpanElement;
@@ -82,7 +91,9 @@ const toggleLocalTools = document.getElementById("toggle-local-tools") as HTMLIn
 const toggleLocalVision = document.getElementById("toggle-local-vision") as HTMLInputElement;
 const btnTestLocalOllama = document.getElementById("btn-test-local-ollama") as HTMLButtonElement;
 const geminiSettingsGroup = document.getElementById("gemini-settings-group") as HTMLDivElement;
+const inputGeminiModel = document.getElementById("input-gemini-model") as HTMLInputElement | null;
 const openaiSettingsGroup = document.getElementById("openai-settings-group") as HTMLDivElement;
+const openaiPresetChips = document.getElementById("openai-preset-chips") as HTMLDivElement | null;
 const inputOpenaiUrl = document.getElementById("input-openai-url") as HTMLInputElement;
 const inputOpenaiModel = document.getElementById("input-openai-model") as HTMLInputElement;
 const openaiKeyStatus = document.getElementById("openai-key-status") as HTMLDivElement;
@@ -91,12 +102,26 @@ const btnClearOpenaiKey = document.getElementById("btn-clear-openai-key") as HTM
 const toggleOpenaiTools = document.getElementById("toggle-openai-tools") as HTMLInputElement;
 const toggleOpenaiVision = document.getElementById("toggle-openai-vision") as HTMLInputElement;
 const btnTestOpenai = document.getElementById("btn-test-openai") as HTMLButtonElement;
+const anthropicSettingsGroup = document.getElementById("anthropic-settings-group") as HTMLDivElement | null;
+const inputAnthropicUrl = document.getElementById("input-anthropic-url") as HTMLInputElement | null;
+const inputAnthropicModel = document.getElementById("input-anthropic-model") as HTMLInputElement | null;
+const anthropicKeyStatus = document.getElementById("anthropic-key-status") as HTMLDivElement | null;
+const inputAnthropicKey = document.getElementById("input-anthropic-key") as HTMLInputElement | null;
+const btnClearAnthropicKey = document.getElementById("btn-clear-anthropic-key") as HTMLButtonElement | null;
+const toggleAnthropicVision = document.getElementById("toggle-anthropic-vision") as HTMLInputElement | null;
+const btnTestAnthropic = document.getElementById("btn-test-anthropic") as HTMLButtonElement | null;
 const apiKeyStatus = document.getElementById("api-key-status") as HTMLDivElement;
 const inputApiKey = document.getElementById("input-api-key") as HTMLInputElement;
 const btnClearKey = document.getElementById("btn-clear-key") as HTMLButtonElement;
 const selectSkydiveMode = document.getElementById("select-skydive-mode") as HTMLSelectElement;
 const selectSttModel = document.getElementById("select-stt-model") as HTMLSelectElement;
+const hardwareProfileStatus = document.getElementById("hardware-profile-status") as HTMLDivElement | null;
+const btnInstallUniversalStt = document.getElementById("btn-install-universal-stt") as HTMLButtonElement | null;
+const selectMicDevice = document.getElementById("select-mic-device") as HTMLSelectElement | null;
+const btnRefreshMics = document.getElementById("btn-refresh-mics") as HTMLButtonElement | null;
+const toggleNeuralAudioFilter = document.getElementById("toggle-neural-audio-filter") as HTMLInputElement | null;
 const memoryCdpStatus = document.getElementById("memory-cdp-status") as HTMLDivElement;
+const btnOpenExtension = document.getElementById("btn-open-extension") as HTMLButtonElement | null;
 const btnLaunchCdp = document.getElementById("btn-launch-cdp") as HTMLButtonElement;
 const selectVoiceStyle = document.getElementById("select-voice-style") as HTMLSelectElement;
 const selectVoicePreset = document.getElementById("select-voice-preset") as HTMLSelectElement;
@@ -132,15 +157,24 @@ let currentConfig: TianjiConfig = {
   localSupportsVision: false,
   skydiveMode: "auto",
   localVisionModel: "qwen2.5vl:3b",
-  sttModel: "fast_small",
+  sttModel: "auto",
+  micDeviceId: "",
+  neuralAudioFilter: true,
+  avatarMode: "maiden_25d",
   hasApiKey: false,
   maskedApiKey: "",
+  geminiModel: "gemini-3.5-flash",
   openaiBaseUrl: "http://localhost:11434/v1",
   hasOpenaiApiKey: false,
   maskedOpenaiApiKey: "",
   openaiModel: "qwen2.5:7b",
   openaiSupportsTools: true,
   openaiSupportsVision: false,
+  anthropicBaseUrl: "https://api.anthropic.com",
+  hasAnthropicApiKey: false,
+  maskedAnthropicApiKey: "",
+  anthropicModel: "claude-sonnet-4-5",
+  anthropicSupportsVision: true,
   voice: "zh-CN-XiaoxiaoNeural",
   voiceStyle: "guofeng_zh",
   etherealVoiceEffect: true,
@@ -160,6 +194,7 @@ let openaiVoiceActive = false;
 let openaiMuted = false;
 let openaiVisionOn = false;
 let openaiBusy = false;
+let pendingSingleTurnEnd = false;
 let streamedChunkCount = 0;
 let currentState: AssistantState = "dormant";
 let wakeStatus: WakeListenerStatus = "off";
@@ -175,28 +210,40 @@ let isDraggingOrb = false;
 
 const overlayCanvas = new OverlayCanvas(overlayCanvasEl);
 const astrolabe = new Armillary3DOrb(astrolabeCanvasEl);
+const avatarStage = maidenCanvasEl ? new GuofengAvatarStage(maidenCanvasEl, vrmCanvasEl) : null;
+
+function applyAvatarMode(mode: AvatarMode): void {
+  orbContainer.classList.toggle("mode-maiden", mode === "maiden_25d");
+  orbContainer.classList.toggle("mode-vrm", mode === "vrm_3d");
+  astrolabeCanvasEl.classList.toggle("hidden", mode !== "orb_3d");
+  avatarStage?.setMode(mode);
+}
 
 const ttsPlayer = new XiaoxiaoTtsPlayer({
-  onAmplitude: (level) => astrolabe.setAmplitude(level),
+  onAmplitude: (level) => {
+    astrolabe.setAmplitude(level);
+    avatarStage?.setAmplitude(level);
+  },
+  onLipSync: (frame) => {
+    avatarStage?.setLipSync(frame);
+  },
   onSpeakingChange: (speaking) => {
+    // Hard echo guard: mute native WASAPI mic while Xiaoxiao speaks + 500ms tail
+    wakeListener.setTtsSpeaking(speaking);
     if (speaking) {
-      if (openaiVoiceActive && !openaiMuted) {
-        wakeListener.setBargeInWatch(true);
-        void wakeListener.resume(currentConfig.wakePhrases);
-      }
       if (!isKilledState) setAssistantState("speaking");
+    } else if (pendingSingleTurnEnd && !isKilledState) {
+      pendingSingleTurnEnd = false;
+      endOpenAIVoiceSession();
     } else if (openaiVoiceActive && !isKilledState) {
-      wakeListener.setBargeInWatch(false);
       setAssistantState("listening");
       if (!openaiMuted && !openaiBusy) {
         wakeListener.setMode("command");
         void wakeListener.resume(currentConfig.wakePhrases);
       }
     } else if (currentState === "speaking" && !liveClient.isConnected()) {
-      wakeListener.setBargeInWatch(false);
       setAssistantState(isKilledState ? "killed" : "dormant");
     } else if (currentState === "speaking" && liveClient.isConnected()) {
-      wakeListener.setBargeInWatch(false);
       setAssistantState("listening");
     }
   },
@@ -214,12 +261,13 @@ function showDrawer(): void {
 async function refreshMemoryCdpOverview(): Promise<void> {
   try {
     const info = await window.tianji.getMemoryOverview();
-    const cdpTxt = info.cdpConnected
-      ? `Chrome Skydive: Đã kết nối`
-      : `Chrome Skydive: Chưa mở`;
-    memoryCdpStatus.textContent = `Trí nhớ: ${info.factCount} mục · Thói quen: ${info.routineNames.length} · ${cdpTxt}`;
+    const extTxt = info.extensionConnected
+      ? "Extension: Đã kết nối"
+      : "Extension: Chưa cài";
+    const cdpTxt = info.cdpConnected ? "CDP: Đã mở" : "CDP: Tắt";
+    memoryCdpStatus.textContent = `SQLite: ${info.factCount} ký ức · ${info.routineNames.length} thói quen · ${extTxt} · ${cdpTxt}`;
   } catch {
-    memoryCdpStatus.textContent = "Chưa đọc được trạng thái trí nhớ / CDP.";
+    memoryCdpStatus.textContent = "Chưa đọc được trạng thái trí nhớ / trình duyệt.";
   }
 }
 
@@ -390,6 +438,8 @@ function scheduleWakeResume(delayMs = 800): void {
   }, delayMs);
 }
 
+let lastMediaControlled = false;
+
 function endOpenAIVoiceSession(): void {
   openaiVoiceActive = false;
   openaiMuted = false;
@@ -402,24 +452,35 @@ function endOpenAIVoiceSession(): void {
   btnMute.classList.remove("danger");
   clearAutoSleepTimer();
   ttsPlayer.stop();
+  const shouldResumeMedia = !lastMediaControlled;
+  lastMediaControlled = false;
+  void window.tianji.restoreMedia?.(shouldResumeMedia);
   wakeListener.setMode("wake");
   setAssistantState("dormant");
 }
 
 function isLocalOrOpenAiProvider(provider: LlmProvider): boolean {
-  return provider === "local_pc" || provider === "openai_compatible";
+  return (
+    provider === "local_pc" ||
+    provider === "openai_compatible" ||
+    provider === "anthropic"
+  );
 }
 
 function getActiveModelName(): string {
-  return currentConfig.llmProvider === "local_pc"
-    ? currentConfig.localModel
-    : currentConfig.openaiModel;
+  if (currentConfig.llmProvider === "local_pc") return currentConfig.localModel;
+  if (currentConfig.llmProvider === "anthropic")
+    return currentConfig.anthropicModel || "claude-sonnet-4-5";
+  if (currentConfig.llmProvider === "gemini")
+    return currentConfig.geminiModel || "gemini-3.5-flash";
+  return currentConfig.openaiModel;
 }
 
 function activeProviderSupportsVision(): boolean {
-  return currentConfig.llmProvider === "local_pc"
-    ? currentConfig.localSupportsVision
-    : currentConfig.openaiSupportsVision;
+  if (currentConfig.llmProvider === "local_pc") return currentConfig.localSupportsVision;
+  if (currentConfig.llmProvider === "anthropic")
+    return currentConfig.anthropicSupportsVision ?? true;
+  return currentConfig.openaiSupportsVision;
 }
 
 function populateLocalModelOptions(models: string[], activeModel: string): void {
@@ -453,6 +514,7 @@ function syncProviderVisibility(provider: LlmProvider): void {
   localPcSettingsGroup.classList.toggle("hidden", provider !== "local_pc");
   geminiSettingsGroup.classList.toggle("hidden", provider !== "gemini");
   openaiSettingsGroup.classList.toggle("hidden", provider !== "openai_compatible");
+  anthropicSettingsGroup?.classList.toggle("hidden", provider !== "anthropic");
   if (provider === "local_pc") {
     void refreshLocalOllamaUi();
   }
@@ -467,8 +529,12 @@ async function runProviderTextTurn(value: string): Promise<void> {
   });
 
   if (currentConfig.llmProvider === "gemini" && !currentConfig.hasApiKey) {
-    showNotice("Hãy nạp Gemini API Key (hoặc chuyển sang PC Cục bộ / OpenAI-Compatible) tại tab Linh Thạch.");
+    showNotice("Hãy nạp Gemini API Key (hoặc chuyển sang PC Cục bộ / OpenAI-Compatible / Claude) tại tab Linh Thạch.");
     speakWakeGreeting();
+    return;
+  }
+  if (currentConfig.llmProvider === "anthropic" && !currentConfig.hasAnthropicApiKey) {
+    showNotice("Hãy nạp Anthropic API Key tại tab Linh Thạch.");
     return;
   }
 
@@ -476,11 +542,21 @@ async function runProviderTextTurn(value: string): Promise<void> {
   streamedChunkCount = 0;
   if (openaiVoiceActive) wakeListener.pause();
   setAssistantState("acting");
+  sessionSubtitle.textContent = `Đã nghe: ${value.slice(0, 42)}`;
+  let playedMusic = false;
+  let mediaControlled = false;
+  let resAlreadyQuiet = true;
   try {
     const res = await window.tianji.sendTextCommandFallback(
       value,
       openaiVisionOn && (activeProviderSupportsVision() || currentConfig.skydiveMode !== "off")
     );
+    playedMusic = res.toolsExecuted.includes("play_youtube");
+    mediaControlled = res.toolsExecuted.some(
+      (t) => t === "play_youtube" || t === "media_control"
+    );
+    lastMediaControlled = mediaControlled;
+    if (res.emotion) avatarStage?.setEmotion(res.emotion);
     const capId = `model-fb-${Date.now()}`;
     appendOrUpdateTranscript(
       {
@@ -493,8 +569,11 @@ async function runProviderTextTurn(value: string): Promise<void> {
       res.toolsExecuted
     );
     resetAutoSleepTimer();
-    if (streamedChunkCount === 0) {
+    if (!res.alreadySpoken && streamedChunkCount === 0) {
+      resAlreadyQuiet = false;
       speakAssistantText(res.reply);
+    } else if (res.alreadySpoken || streamedChunkCount > 0) {
+      resAlreadyQuiet = false;
     }
     void refreshMemoryCdpOverview();
   } catch (err) {
@@ -506,9 +585,16 @@ async function runProviderTextTurn(value: string): Promise<void> {
     }
   } finally {
     openaiBusy = false;
-    if (openaiVoiceActive && !isKilledState && !openaiMuted && currentState !== "speaking") {
-      wakeListener.setMode("command");
-      void wakeListener.resume(currentConfig.wakePhrases);
+    // Single-Turn Safety: return to wake mode AFTER Xiaoxiao finishes speaking!
+    if (openaiVoiceActive) {
+      if (playedMusic) {
+        showNotice("Đang phát nhạc — gọi \"Tiểu Cơ\" / \"Tiểu Linh\" hoặc nhấn Alt+Space để ra lệnh tiếp.");
+      }
+      if (currentState === "speaking" || !resAlreadyQuiet) {
+        pendingSingleTurnEnd = true;
+      } else {
+        endOpenAIVoiceSession();
+      }
     }
   }
 }
@@ -516,6 +602,7 @@ async function runProviderTextTurn(value: string): Promise<void> {
 function setAssistantState(state: AssistantState): void {
   currentState = state;
   astrolabe.setState(state);
+  avatarStage?.setState(state);
   orbStatusDot.className = "";
   orbStatusDot.classList.add(state);
   if (state === "dormant") {
@@ -546,7 +633,9 @@ function setAssistantState(state: AssistantState): void {
       currentConfig.llmProvider === "local_pc"
         ? `PC Cục bộ (${getActiveModelName()}) · Đang nghe`
         : currentConfig.llmProvider === "openai_compatible"
-        ? `OpenAI-Compatible (${getActiveModelName()}) · Đang nghe`
+        ? `LLM (${getActiveModelName()}) · Đang nghe`
+        : currentConfig.llmProvider === "anthropic"
+        ? `Claude (${getActiveModelName()}) · Đang nghe`
         : "Đang lắng nghe chủ nhân · Alt+Space";
     resetAutoSleepTimer();
   } else if (state === "speaking") {
@@ -707,7 +796,7 @@ const wakeListener = new WakeWordListener({
   onCommandHeard: (transcript) => {
     if (!openaiVoiceActive || isKilledState || openaiBusy) return;
     const lower = transcript.toLowerCase();
-    if (/tạm nghỉ|nghỉ ngơi|ngủ đi|thu trận|tắt đi/.test(lower)) {
+    if (/^(tạm biệt|tạm nghỉ|nghỉ ngơi|ngủ đi|thu trận|tắt đi|thôi nhé|thôi được rồi|dừng nghe|không cần nữa|cảm ơn nhé?)\b/i.test(lower.trim())) {
       sfx.playRest();
       endOpenAIVoiceSession();
       return;
@@ -724,7 +813,7 @@ const wakeListener = new WakeWordListener({
       void wakeListener.resume(currentConfig.wakePhrases);
     }
   },
-  onWakeDetected: ({ phrase, transcript }) => {
+  onWakeDetected: ({ phrase, transcript, remainder }) => {
     if (isKilledState || isAnySessionActive()) return;
     window.tianji.showOverlay();
     sfx.playAwaken();
@@ -734,10 +823,27 @@ const wakeListener = new WakeWordListener({
       id: `wake-${Date.now()}`,
       x: orbRect.left + orbRect.width / 2,
       y: orbRect.top + orbRect.height / 2,
-      label: `Đã nghe: ${phrase}`,
+      label: remainder ? `Lệnh nhanh: ${remainder.slice(0, 28)}` : `Đã nghe: ${phrase}`,
       style: "point",
       durationMs: 2200
     });
+
+    // Siri / Google One-Shot Command: execute immediately in ONE breath without greeting wait!
+    if (
+      remainder &&
+      remainder.trim().length >= 3 &&
+      (isLocalOrOpenAiProvider(currentConfig.llmProvider) || currentConfig.hasApiKey)
+    ) {
+      isKilledState = false;
+      safetyBanner.classList.add("hidden");
+      openaiVoiceActive = true;
+      openaiMuted = false;
+      openaiBusy = false;
+      lastMediaControlled = false;
+      void window.tianji.resetSafety();
+      void runProviderTextTurn(remainder.trim());
+      return;
+    }
 
     appendOrUpdateTranscript({
       id: `wake-user-${Date.now()}`,
@@ -789,6 +895,9 @@ function applyConfigToUi(cfg: TianjiConfig): void {
   toggleLocalTools.checked = cfg.localSupportsTools;
   toggleLocalVision.checked = cfg.localSupportsVision;
   syncProviderVisibility(cfg.llmProvider);
+  if (inputGeminiModel) {
+    inputGeminiModel.value = cfg.geminiModel || "gemini-3.5-flash";
+  }
   inputOpenaiUrl.value = cfg.openaiBaseUrl;
   inputOpenaiModel.value = cfg.openaiModel;
   openaiKeyStatus.textContent = cfg.hasOpenaiApiKey
@@ -796,11 +905,36 @@ function applyConfigToUi(cfg: TianjiConfig): void {
     : "Không dùng khóa (chế độ local)";
   toggleOpenaiTools.checked = cfg.openaiSupportsTools;
   toggleOpenaiVision.checked = cfg.openaiSupportsVision;
+  if (inputAnthropicUrl) {
+    inputAnthropicUrl.value = cfg.anthropicBaseUrl || "https://api.anthropic.com";
+  }
+  if (inputAnthropicModel) {
+    inputAnthropicModel.value = cfg.anthropicModel || "claude-sonnet-4-5";
+  }
+  if (anthropicKeyStatus) {
+    anthropicKeyStatus.textContent = cfg.hasAnthropicApiKey
+      ? `Đã nạp khóa: ${cfg.maskedAnthropicApiKey}`
+      : "Chưa nạp Anthropic API Key";
+  }
+  if (toggleAnthropicVision) {
+    toggleAnthropicVision.checked = cfg.anthropicSupportsVision ?? true;
+  }
   apiKeyStatus.textContent = cfg.hasApiKey
     ? `Đã nạp Linh Thạch: ${cfg.maskedApiKey}`
     : "Chưa nạp khóa (vào mục Linh Thạch để nhập Gemini API Key)";
   selectSkydiveMode.value = cfg.skydiveMode;
-  selectSttModel.value = cfg.sttModel;
+  selectSttModel.value = cfg.sttModel || "auto";
+  if (selectMicDevice) {
+    const exists = Array.from(selectMicDevice.options).some((o) => o.value === (cfg.micDeviceId || ""));
+    if (exists) selectMicDevice.value = cfg.micDeviceId || "";
+  }
+  if (toggleNeuralAudioFilter) {
+    toggleNeuralAudioFilter.checked = cfg.neuralAudioFilter ?? true;
+  }
+  const avMode = (cfg.avatarMode || "maiden_25d") as AvatarMode;
+  if (selectAvatarMode) selectAvatarMode.value = avMode;
+  applyAvatarMode(avMode);
+  wakeListener.configureAudio(cfg.micDeviceId || "", cfg.neuralAudioFilter ?? true);
   selectVoiceStyle.value = cfg.voiceStyle;
   const matchingOption = Array.from(selectVoicePreset.options).find(
     (opt) => opt.value === cfg.voice
@@ -844,6 +978,9 @@ async function awakenWithGreeting(heardPhrase?: string): Promise<void> {
 
   if (isLocalOrOpenAiProvider(currentConfig.llmProvider)) {
     await window.tianji.resetChatHistory();
+    // Siri / Google Auto Media Ducking: pause speaker music while listening to prevent mic bleed!
+    lastMediaControlled = false;
+    void window.tianji.duckMedia?.();
     openaiVoiceActive = true;
     openaiMuted = false;
     openaiBusy = false;
@@ -851,7 +988,9 @@ async function awakenWithGreeting(heardPhrase?: string): Promise<void> {
     const modeLabel =
       currentConfig.llmProvider === "local_pc"
         ? `PC Cục bộ (${getActiveModelName()})`
-        : `OpenAI-Compatible (${getActiveModelName()})`;
+        : currentConfig.llmProvider === "anthropic"
+        ? `Claude (${getActiveModelName()})`
+        : `LLM (${getActiveModelName()})`;
     appendOrUpdateTranscript({
       id: `sys-oai-${Date.now()}`,
       source: "system",
@@ -1006,6 +1145,7 @@ orbContainer.addEventListener("pointermove", (e) => {
     const nx = (e.clientX - (rect.left + rect.width / 2)) / (rect.width / 2);
     const ny = (e.clientY - (rect.top + rect.height / 2)) / (rect.height / 2);
     astrolabe.setPointerTilt(nx, ny);
+    avatarStage?.setPointerTilt(nx, ny);
     return;
   }
   const dx = e.clientX - dragStartX;
@@ -1193,6 +1333,166 @@ btnRefreshLocalModels.addEventListener("click", () => {
   void refreshLocalOllamaUi();
 });
 
+async function refreshMicDevices(): Promise<void> {
+  if (!selectMicDevice) return;
+  try {
+    const saved = currentConfig.micDeviceId || "";
+    selectMicDevice.innerHTML = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "Mặc định Windows";
+    selectMicDevice.appendChild(defOpt);
+    if (window.tianji.listAudioInputs) {
+      const nativeMics = await window.tianji.listAudioInputs();
+      for (const m of nativeMics) {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent = m.isDefault ? `${m.label} (mặc định)` : m.label;
+        selectMicDevice.appendChild(opt);
+      }
+    }
+    selectMicDevice.value = Array.from(selectMicDevice.options).some((o) => o.value === saved)
+      ? saved
+      : "";
+  } catch {
+    // Ignore enumeration errors
+  }
+}
+
+btnRefreshMics?.addEventListener("click", () => {
+  void refreshMicDevices();
+});
+void refreshMicDevices();
+
+// 1-click OpenAI-Compatible provider preset chips
+openaiPresetChips?.querySelectorAll<HTMLButtonElement>(".chip-btn").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    const url = chip.dataset.url;
+    const model = chip.dataset.model;
+    if (url) inputOpenaiUrl.value = url;
+    if (model) inputOpenaiModel.value = model;
+    showNotice(`Đã điền mẫu ${chip.textContent} — nhập API Key (nếu cần) rồi nhấn Lưu Linh Thạch.`);
+  });
+});
+
+// Hardware profile & universal STT bootstrapper
+async function refreshHardwareProfile(): Promise<void> {
+  if (!hardwareProfileStatus) return;
+  try {
+    const [hw, sttStatus] = await Promise.all([
+      window.tianji.getHardwareProfile?.(),
+      window.tianji.getLocalSttStatus()
+    ]);
+    if (hw) {
+      const recLabel =
+        hw.recommendedStt === "accurate_turbo"
+          ? "CUDA Turbo + Zipformer"
+          : hw.recommendedStt === "zipformer_vi"
+          ? "Zipformer-30M-VI CPU (~46ms)"
+          : "Whisper CPU Small";
+      hardwareProfileStatus.textContent = `${hw.summary} · Gợi ý: ${recLabel}`;
+    }
+    if (btnInstallUniversalStt) {
+      if (sttStatus.available && sttStatus.vadAvailable) {
+        btnInstallUniversalStt.textContent = "Gói giọng nói phổ thông: Đã sẵn sàng ✓";
+        btnInstallUniversalStt.disabled = true;
+      } else {
+        btnInstallUniversalStt.textContent = "Tải gói giọng nói phổ thông (~45 MB · mọi PC)";
+        btnInstallUniversalStt.disabled = false;
+      }
+    }
+  } catch {
+    hardwareProfileStatus.textContent = "Chế độ tự thích ứng mọi cấu hình CPU/GPU.";
+  }
+}
+void refreshHardwareProfile();
+
+btnInstallUniversalStt?.addEventListener("click", async () => {
+  if (!window.tianji.installUniversalStt) return;
+  btnInstallUniversalStt.disabled = true;
+  btnInstallUniversalStt.textContent = "Đang tải gói phổ thông...";
+  try {
+    const res = await window.tianji.installUniversalStt();
+    showNotice(res.message);
+    void refreshHardwareProfile();
+  } catch (err) {
+    showNotice(err instanceof Error ? err.message : "Lỗi tải gói giọng nói phổ thông.");
+    btnInstallUniversalStt.disabled = false;
+    btnInstallUniversalStt.textContent = "Thử tải lại gói giọng nói phổ thông";
+  }
+});
+
+window.tianji.onSttInstallProgress?.((msg) => {
+  if (hardwareProfileStatus && msg) {
+    hardwareProfileStatus.textContent = msg;
+  }
+});
+
+// Anthropic Claude handlers
+btnClearAnthropicKey?.addEventListener("click", async () => {
+  const saved = await window.tianji.saveConfig({ clearAnthropicApiKey: true });
+  applyConfigToUi(saved);
+  showNotice("Đã xóa Anthropic API Key.");
+});
+
+btnTestAnthropic?.addEventListener("click", async () => {
+  const saved = await window.tianji.saveConfig({
+    llmProvider: "anthropic",
+    anthropicBaseUrl: inputAnthropicUrl?.value.trim() || "https://api.anthropic.com",
+    anthropicModel: inputAnthropicModel?.value.trim() || "claude-sonnet-4-5",
+    anthropicApiKey: inputAnthropicKey?.value.trim() || undefined,
+    anthropicSupportsVision: toggleAnthropicVision?.checked ?? true
+  });
+  if (inputAnthropicKey) inputAnthropicKey.value = "";
+  applyConfigToUi(saved);
+  btnTestAnthropic.disabled = true;
+  btnTestAnthropic.textContent = "Đang kiểm tra Claude...";
+  try {
+    const res = await window.tianji.testAnthropicConnection?.();
+    if (res) showNotice(res.message);
+  } catch (err) {
+    showNotice(err instanceof Error ? err.message : "Lỗi kiểm tra kết nối Claude.");
+  } finally {
+    btnTestAnthropic.disabled = false;
+    btnTestAnthropic.textContent = "Kiểm tra kết nối Claude";
+  }
+});
+
+selectAvatarMode?.addEventListener("change", async () => {
+  const mode = (selectAvatarMode.value as AvatarMode) || "maiden_25d";
+  applyAvatarMode(mode);
+  const saved = await window.tianji.saveConfig({ avatarMode: mode });
+  currentConfig = saved;
+});
+
+btnLoadVrm?.addEventListener("click", () => {
+  inputVrmFile?.click();
+});
+
+inputVrmFile?.addEventListener("change", async () => {
+  const file = inputVrmFile.files?.[0];
+  if (!file || !avatarStage) return;
+  try {
+    const name = await avatarStage.loadVrmFile(file);
+    if (vrmFileStatus) vrmFileStatus.textContent = name;
+    if (selectAvatarMode) selectAvatarMode.value = "vrm_3d";
+    applyAvatarMode("vrm_3d");
+    await window.tianji.saveConfig({ avatarMode: "vrm_3d" });
+    showNotice(`Đã nạp nhân vật 3D VRM: ${name}`);
+  } catch (err) {
+    showNotice(err instanceof Error ? err.message : "Không nạp được file .vrm.");
+  }
+});
+
+btnOpenExtension?.addEventListener("click", async () => {
+  try {
+    const res = await window.tianji.openExtensionFolder?.();
+    showNotice(res?.message || "Mở chrome://extensions → Load unpacked → chọn thư mục browser-extension.");
+  } catch (err) {
+    showNotice(err instanceof Error ? err.message : "Không mở được thư mục Extension.");
+  }
+});
+
 btnLaunchCdp.addEventListener("click", async () => {
   btnLaunchCdp.disabled = true;
   btnLaunchCdp.textContent = "Đang mở Chrome...";
@@ -1204,7 +1504,7 @@ btnLaunchCdp.addEventListener("click", async () => {
     showNotice(err instanceof Error ? err.message : "Không mở được Chrome Skydive.");
   } finally {
     btnLaunchCdp.disabled = false;
-    btnLaunchCdp.textContent = "Mở Chrome chế độ Skydive (CDP)";
+    btnLaunchCdp.textContent = "Chrome CDP";
   }
 });
 
@@ -1292,12 +1592,20 @@ btnSaveSettings.addEventListener("click", async () => {
     localSupportsVision: toggleLocalVision.checked,
     skydiveMode: selectSkydiveMode.value as SkydiveMode,
     sttModel: selectSttModel.value as SttModelPref,
+    micDeviceId: selectMicDevice?.value ?? "",
+    neuralAudioFilter: toggleNeuralAudioFilter?.checked ?? true,
+    avatarMode: (selectAvatarMode?.value as AvatarMode) || "maiden_25d",
     apiKey: inputApiKey.value.trim() || undefined,
+    geminiModel: inputGeminiModel?.value.trim() || "gemini-3.5-flash",
     openaiBaseUrl: inputOpenaiUrl.value.trim(),
     openaiModel: inputOpenaiModel.value.trim() || "qwen2.5:7b",
     openaiApiKey: inputOpenaiKey.value.trim() || undefined,
     openaiSupportsTools: toggleOpenaiTools.checked,
     openaiSupportsVision: toggleOpenaiVision.checked,
+    anthropicBaseUrl: inputAnthropicUrl?.value.trim() || "https://api.anthropic.com",
+    anthropicModel: inputAnthropicModel?.value.trim() || "claude-sonnet-4-5",
+    anthropicApiKey: inputAnthropicKey?.value.trim() || undefined,
+    anthropicSupportsVision: toggleAnthropicVision?.checked ?? true,
     voice: selectVoicePreset.value || "zh-CN-XiaoxiaoNeural",
     voiceStyle: selectVoiceStyle.value as VoiceStyle,
     etherealVoiceEffect: toggleEtherealVoice.checked,
@@ -1315,8 +1623,16 @@ btnSaveSettings.addEventListener("click", async () => {
   });
   inputApiKey.value = "";
   inputOpenaiKey.value = "";
+  if (inputAnthropicKey) inputAnthropicKey.value = "";
   applyConfigToUi(saved);
+  const micChanged = wakeListener.configureAudio(
+    saved.micDeviceId || "",
+    saved.neuralAudioFilter ?? true
+  );
   if (saved.wakeWordEnabled && currentState === "dormant" && !isKilledState) {
+    if (micChanged && wakeListener.isRunning()) {
+      wakeListener.pause();
+    }
     void wakeListener.resume(saved.wakePhrases);
   } else if (!saved.wakeWordEnabled) {
     wakeListener.pause();
@@ -1407,7 +1723,9 @@ window.tianji.onConfigUpdated((cfg) => {
       ? `Đã chuyển sang PC Cục bộ (${cfg.localModel})`
       : cfg.llmProvider === "openai_compatible"
       ? `Đã chuyển sang OpenAI-Compatible (${cfg.openaiModel})`
-      : "Đã chuyển sang Gemini API"
+      : cfg.llmProvider === "anthropic"
+      ? `Đã chuyển sang Anthropic Claude (${cfg.anthropicModel || "claude-sonnet-4-5"})`
+      : `Đã chuyển sang Gemini API (${cfg.geminiModel || "gemini-3.5-flash"})`
   );
 });
 

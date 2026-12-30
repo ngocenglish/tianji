@@ -208,17 +208,19 @@ export function prepareAudioForStt(
   const minLen = Math.round(sampleRate * 0.28);
   const valid =
     trimmed.length >= minLen &&
-    peak >= 0.035 &&
-    rms >= 0.01 &&
-    voicedRatio >= 0.12;
+    peak >= 0.045 &&
+    rms >= 0.012 &&
+    voicedRatio >= 0.14;
 
   if (!valid) {
     return { audio: trimmed, rms, peak, voicedRatio, valid: false };
   }
 
-  // Peak-normalize toward 0.78 with gain clamped to [1.0, 5.0]
-  const targetPeak = 0.78;
-  const gain = Math.max(1.0, Math.min(5.0, targetPeak / Math.max(1e-6, peak)));
+  // Gentle RMS-based normalization toward 0.11 with gain strictly clamped to [1.0, 2.4]
+  // (avoids boosting quiet room noise into loud static)
+  const targetRms = 0.11;
+  const maxSafeGain = 0.85 / Math.max(1e-6, peak);
+  const gain = Math.max(1.0, Math.min(2.4, maxSafeGain, targetRms / Math.max(1e-6, rms)));
   if (gain > 1.001) {
     for (let i = 0; i < trimmed.length; i++) {
       trimmed[i] = Math.max(-1, Math.min(1, trimmed[i] * gain));

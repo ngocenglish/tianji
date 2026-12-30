@@ -1,72 +1,29 @@
 {
   "name": "tianji",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "TianJi (天机) — Trợ lý máy tính Windows phong cách Thủy Mặc powered by Gemini Live API",
-  "main": "dist/main/index.cjs",
+  "description": "TianJi (天机) — Windows Guofeng Personal AI Assistant & Computer-Use Agent (Tauri v2 + Rust + Chrome MV3 Extension + SQLite)",
   "scripts": {
     "icon": "node scripts/generate-icon.cjs",
     "typecheck": "tsc --noEmit",
-    "build:main": "esbuild src/main/index.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist/main/index.cjs",
-    "build:preload": "esbuild src/preload/index.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist/preload/index.cjs",
-    "build:renderer": "vite build && node scripts/copy-ort-wasm.cjs",
-    "build": "npm.cmd run build:main && npm.cmd run build:preload && npm.cmd run build:renderer",
-    "start": "npm.cmd run build && node scripts/launch.cjs",
-    "release:dir": "npm.cmd run icon && npm.cmd run build && npx.cmd electron-builder --win --dir",
-    "release": "npm.cmd run icon && npm.cmd run build && npx.cmd electron-builder --win nsis",
-    "test:build": "esbuild src/main/powershell.ts src/main/safetyCore.ts src/main/toolDefs.ts src/main/promptBuilder.ts src/main/openaiCore.ts src/main/localOllama.ts src/main/localStt.ts src/main/youtubeSearch.ts src/main/winAgent.ts src/main/memoryStore.ts src/main/cdpBrowser.ts src/main/telemetry.ts src/shared/wakeMatcher.ts src/shared/replyParser.ts src/shared/sttFilter.ts src/shared/skydiveRouter.ts --bundle --platform=node --format=esm --outdir=dist/test-modules && esbuild src/main/edgeTts.ts --bundle --platform=node --format=cjs --outfile=dist/test-modules/main/edgeTts.cjs",
-    "test": "npm.cmd run test:build && node --test tests/core.test.mjs"
-  },
-  "build": {
-    "appId": "com.tianji.assistant",
-    "productName": "TianJi",
-    "directories": {
-      "output": "release",
-      "buildResources": "build"
-    },
-    "asar": true,
-    "files": [
-      "dist/main/**/*",
-      "dist/preload/**/*",
-      "dist/renderer/**/*",
-      "build/icon.ico",
-      "build/icon.png",
-      "!dist/test-modules/**"
-    ],
-    "win": {
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "icon": "build/icon.ico",
-      "signAndEditExecutable": false
-    },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "shortcutName": "TianJi",
-      "runAfterFinish": true,
-      "installerIcon": "build/icon.ico",
-      "uninstallerIcon": "build/icon.ico",
-      "uninstallDisplayName": "TianJi (天机)"
-    }
+    "dev:renderer": "vite",
+    "build:renderer": "vite build",
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "test:shared": "esbuild src/shared/wakeMatcher.ts src/shared/replyParser.ts src/shared/sttFilter.ts src/shared/skydiveRouter.ts --bundle --platform=node --format=esm --outdir=dist/test-modules/shared && node --test tests/core.test.mjs",
+    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "test": "npm.cmd run test:shared && npm.cmd run test:rust"
   },
   "dependencies": {
-    "@google/genai": "^3.12.0"
+    "@google/genai": "^3.12.0",
+    "@pixiv/three-vrm": "^3.7.0",
+    "@tauri-apps/api": "^2.5.0"
   },
   "devDependencies": {
-    "@andresaya/edge-tts": "^1.9.2",
-    "@huggingface/transformers": "^4.4.0",
+    "@tauri-apps/cli": "^2.5.0",
     "@types/node": "^22.0.0",
     "@types/three": "^0.188.0",
-    "electron": "^45.8.3",
-    "electron-builder": "^26.18.0",
     "esbuild": "^0.25.0",
     "three": "^0.188.0",
     "typescript": "^5.8.0",

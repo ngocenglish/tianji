@@ -1,5 +1,15 @@
+import type { SpeechSynthesisResult } from "../shared/types";
+
+export interface LipSyncFrame {
+  level: number;
+  aa: number;
+  oh: number;
+  ee: number;
+}
+
 export interface TtsPlayerCallbacks {
   onAmplitude?: (level: number) => void;
+  onLipSync?: (frame: LipSyncFrame) => void;
   onSpeakingChange?: (speaking: boolean) => void;
   onError?: (message: string) => void;
 }
@@ -7,11 +17,13 @@ export interface TtsPlayerCallbacks {
 interface QueueItem {
   text: string;
   voiceOverride?: string;
+  synthPromise: Promise<SpeechSynthesisResult>;
 }
 
 /**
- * Plays Microsoft Edge Neural TTS audio (Xiaoxiao Mainland default)
- * with optional ethereal Spirit-Hall reverb and real-time voice amplitude metering.
+ * AIRI-inspired low-latency Microsoft Edge Neural TTS player (Xiaoxiao Mainland default)
+ * featuring parallel sentence prefetching (0ms inter-sentence gap) and 3-band formant
+ * lip-sync metering (aa / oh / ee) for real-time virtual avatar animation.
  */
 export class XiaoxiaoTtsPlayer {
   private callbacks: TtsPlayerCallbacks;
@@ -60,7 +72,7 @@ export class XiaoxiaoTtsPlayer {
     if (this.impulseBuffer && this.impulseBuffer.sampleRate === ctx.sampleRate) {
       return this.impulseBuffer;
     }
-    const duration = 0.95;
+    const duration = 0.9;
     const len = Math.floor(ctx.sampleRate * duration);
     const buf = ctx.createBuffer(2, len, ctx.sampleRate);
     for (let ch = 0; ch < 2; ch++) {
@@ -78,7 +90,9 @@ export class XiaoxiaoTtsPlayer {
   async enqueue(text: string, voiceOverride?: string): Promise<void> {
     const cleaned = text.trim();
     if (!cleaned) return;
-    this.queue.push({ text: cleaned, voiceOverride });
+    // Prefetch synthesis immediately in parallel so sentence N+1 is ready before sentence N ends!
+    const synthPromise = window.tianji.synthesizeSpeech(cleaned, voiceOverride);
+    this.queue.push({ text: cleaned, voiceOverride, synthPromise });
     if (!this.playing) {
       void this.drainQueue();
     }
@@ -99,6 +113,7 @@ export class XiaoxiaoTtsPlayer {
       cancelAnimationFrame(this.ampRafId);
       this.ampRafId = 0;
     }
+    this.callbacks.onLipSync?.({ level: 0, aa: 0, oh: 0, ee: 0 });
     if (this.playing) {
       this.playing = false;
       this.callbacks.onSpeakingChange?.(false);
@@ -111,10 +126,27 @@ export class XiaoxiaoTtsPlayer {
     const tick = () => {
       if (!this.playing || !this.currentSource) return;
       analyser.getByteFrequencyData(bins);
-      let sum = 0;
-      for (let i = 0; i < bins.length; i++) sum += bins[i];
-      const level = Math.min(1, (sum / bins.length / 255) * 3.1);
+      const n = bins.length;
+      let total = 0;
+      let low = 0; // oh / rounding (150–650 Hz)
+      let mid = 0; // aa / open jaw (650–2200 Hz)
+      let high = 0; // ee / brightness (2200–4500 Hz)
+      const lowEnd = Math.max(2, Math.floor(n * 0.12));
+      const midEnd = Math.max(lowEnd + 2, Math.floor(n * 0.36));
+      const highEnd = Math.max(midEnd + 2, Math.floor(n * 0.68));
+      for (let i = 0; i < n; i++) {
+        const v = bins[i];
+        total += v;
+        if (i < lowEnd) low += v;
+        else if (i < midEnd) mid += v;
+        else if (i < highEnd) high += v;
+      }
+      const level = Math.min(1, (total / n / 255) * 3.1);
+      const oh = Math.min(1, (low / lowEnd / 255) * 2.2);
+      const aa = Math.min(1, (mid / (midEnd - lowEnd) / 255) * 2.5);
+      const ee = Math.min(1, (high / (highEnd - midEnd) / 255) * 3.0);
       this.callbacks.onAmplitude?.(level);
+      this.callbacks.onLipSync?.({ level, aa, oh, ee });
       this.ampRafId = requestAnimationFrame(tick);
     };
     this.ampRafId = requestAnimationFrame(tick);
@@ -128,10 +160,7 @@ export class XiaoxiaoTtsPlayer {
     while (this.queue.length > 0 && myGen === this.generation) {
       const item = this.queue.shift()!;
       try {
-        const res = await window.tianji.synthesizeSpeech(
-          item.text,
-          item.voiceOverride
-        );
+        const res = await item.synthPromise;
         if (myGen !== this.generation) break;
 
         const binary = atob(res.audioBase64);
@@ -192,6 +221,7 @@ export class XiaoxiaoTtsPlayer {
               cancelAnimationFrame(this.ampRafId);
               this.ampRafId = 0;
             }
+            this.callbacks.onLipSync?.({ level: 0, aa: 0, oh: 0, ee: 0 });
             resolve();
           };
 
@@ -208,6 +238,7 @@ export class XiaoxiaoTtsPlayer {
 
     if (myGen === this.generation) {
       this.playing = false;
+      this.callbacks.onLipSync?.({ level: 0, aa: 0, oh: 0, ee: 0 });
       this.callbacks.onSpeakingChange?.(false);
     }
   }
