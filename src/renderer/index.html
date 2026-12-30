@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TianJi · 天机</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <!-- Full-screen click-through 3D-projected Thủy Mặc canvas -->
+    <canvas id="overlay-canvas"></canvas>
+
+    <!-- Hidden audio playback element for Gemini Live WebRTC remote stream -->
+    <audio id="remote-audio" autoplay playsinline></audio>
+
+    <!-- Floating Draggable 3D Armillary Sphere Orb (Hồn Thiên Nghi Thủy Mặc) -->
+    <div id="orb-container" class="interactive-zone" title="Kéo để di chuyển · Nhấp để đánh thức / tạm nghỉ (Alt+Space)">
+      <canvas id="astrolabe-canvas" width="292" height="292"></canvas>
+      <div id="orb-status-pill">
+        <span id="orb-status-dot"></span>
+        <span id="orb-status-label">TĨNH TỌA</span>
+      </div>
+      <button id="drawer-toggle-btn" type="button" title="Mở / đóng TianJi Quyển">卷</button>
+    </div>
+
+    <!-- 3D Perspective Unfurling Xuan-Paper Scroll Drawer (TianJi Quyển) -->
+    <div id="scroll-stage" class="interactive-zone hidden">
+      <aside id="scroll-drawer" aria-label="TianJi Quyển">
+        <!-- Top 3D Rosewood & Antique Bronze Scroll Roller -->
+        <div class="scroll-roller scroll-roller-top" aria-hidden="true">
+          <span class="rod-cap rod-cap-left"></span>
+          <span class="rod-shaft"></span>
+          <span class="rod-cap rod-cap-right"></span>
+        </div>
+
+        <!-- Subtle Inline SVG Misty Mountain Ink-Wash & Paper Grain Backdrop -->
+        <svg class="scroll-backdrop-svg" viewBox="0 0 368 560" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
+          <defs>
+            <filter id="xuan-grain" x="0" y="0" width="100%" height="100%">
+              <feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="3" stitchTiles="stitch" />
+              <feColorMatrix type="saturate" values="0" />
+            </filter>
+            <linearGradient id="mtn-far" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#3a5254" stop-opacity="0.14" />
+              <stop offset="100%" stop-color="#f5efe4" stop-opacity="0" />
+            </linearGradient>
+            <linearGradient id="mtn-near" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#22211e" stop-opacity="0.12" />
+              <stop offset="100%" stop-color="#f5efe4" stop-opacity="0" />
+            </linearGradient>
+          </defs>
+          <!-- Distant Song-dynasty misty peaks -->
+          <path d="M-10,490 Q55,395 120,442 T250,400 T390,455 L390,570 L-10,570 Z" fill="url(#mtn-far)" />
+          <path d="M-10,520 Q70,450 148,485 T305,438 T390,495 L390,570 L-10,570 Z" fill="url(#mtn-near)" />
+          <!-- Faint ink mist band -->
+          <ellipse cx="184" cy="492" rx="190" ry="26" fill="#f7f2e8" opacity="0.48" />
+          <!-- Subtle Xuan paper texture -->
+          <rect width="368" height="560" filter="url(#xuan-grain)" opacity="0.045" />
+        </svg>
+
+        <!-- Ornamental Hồi Văn (回纹) Corner SVGs -->
+        <svg class="corner corner-tl" viewBox="0 0 22 22" aria-hidden="true">
+          <path d="M1,21 L1,1 L21,1 M5,16 L5,5 L16,5 M9,11 L9,9 L11,9" fill="none" stroke="currentColor" stroke-width="1.4" />
+        </svg>
+        <svg class="corner corner-tr" viewBox="0 0 22 22" aria-hidden="true">
+          <path d="M21,21 L21,1 L1,1 M17,16 L17,5 L6,5 M13,11 L13,9 L11,9" fill="none" stroke="currentColor" stroke-width="1.4" />
+        </svg>
+        <svg class="corner corner-bl" viewBox="0 0 22 22" aria-hidden="true">
+          <path d="M1,1 L1,21 L21,21 M5,6 L5,17 L16,17 M9,11 L9,13 L11,13" fill="none" stroke="currentColor" stroke-width="1.4" />
+        </svg>
+        <svg class="corner corner-br" viewBox="0 0 22 22" aria-hidden="true">
+          <path d="M21,1 L21,21 L1,21 M17,6 L17,17 L6,17 M13,11 L13,13 L11,13" fill="none" stroke="currentColor" stroke-width="1.4" />
+        </svg>
+
+        <!-- Subtle paper sheen light following pointer tilt -->
+        <div class="scroll-sheen" aria-hidden="true"></div>
+
+        <div class="scroll-body">
+          <header class="drawer-header">
+            <div class="brand">
+              <span class="brand-glyph">天机</span>
+              <div>
+                <div class="brand-title-row">
+                  <div class="brand-title">TIANJI</div>
+                  <span class="vertical-tag" aria-hidden="true">水墨</span>
+                </div>
+                <div class="brand-sub" id="session-subtitle">Khí linh chờ lệnh · Alt+Space</div>
+              </div>
+            </div>
+            <div class="header-actions">
+              <button id="btn-test-array" class="icon-btn" type="button" title="Thử Linh Trận 3D">✦</button>
+              <button id="btn-hide-tray" class="icon-btn" type="button" title="Ẩn hoàn toàn về khay hệ thống (gọi lại bằng Alt+Space)">⎯</button>
+              <button id="btn-close-drawer" class="icon-btn" type="button" title="Cuộn lại">✕</button>
+            </div>
+          </header>
+
+          <!-- Tapered Ink-Brush Divider -->
+          <svg class="brush-divider" viewBox="0 0 330 6" preserveAspectRatio="none" aria-hidden="true">
+            <path d="M0,3 Q80,0.6 165,3 T330,3 Q240,5.2 165,3.4 T0,3 Z" fill="rgba(28,26,23,0.42)" />
+          </svg>
+
+          <nav class="drawer-tabs">
+            <button class="tab-btn active" data-tab="panel-console" type="button">Đàm Đạo</button>
+            <button class="tab-btn" data-tab="panel-settings" type="button">Linh Thạch</button>
+          </nav>
+
+          <!-- Console / Voice Panel -->
+          <section id="panel-console" class="tab-panel active">
+            <div class="quick-controls">
+              <button id="btn-awaken" class="pill-btn primary" type="button">Đánh thức</button>
+              <button id="btn-mute" class="pill-btn" type="button" disabled>Micro: Mở</button>
+              <button id="btn-vision" class="pill-btn" type="button" disabled>Thiên Nhãn</button>
+              <button id="btn-kill" class="pill-btn danger" type="button" title="Alt+X">Phong Ấn</button>
+            </div>
+
+            <button id="btn-wake-toggle" class="pill-btn active-jade" type="button">Khẩu lệnh: Bật (Tiểu Cơ / Tiểu Linh)</button>
+
+            <div id="safety-banner" class="safety-banner hidden">
+              <span id="safety-banner-text">Linh trận đang bị phong ấn.</span>
+              <button id="btn-unseal" class="pill-btn gold-sm" type="button">Gỡ phong ấn</button>
+            </div>
+
+            <div id="notice-banner" class="notice-banner hidden"></div>
+
+            <div id="transcript-feed" class="transcript-feed">
+              <div class="transcript-empty">
+                Nói <strong>“Tiểu Cơ”</strong> hoặc <strong>“Tiểu Linh”</strong> để đánh thức rảnh tay (offline 0đ API), hoặc nhấn <strong>Đánh thức</strong> / <code>Alt+Space</code>. Nhấn <strong>✦</strong> để thử hiệu ứng linh trận 3D ngay lập tức.
+              </div>
+            </div>
+
+            <form id="text-input-form" class="text-input-row">
+              <input
+                id="text-command-input"
+                type="text"
+                placeholder="Truyền âm ngắt lời ngay (hoặc nhập lệnh)..."
+                autocomplete="off"
+              />
+              <button type="submit" class="send-btn" title="Gửi ngay (mode: immediate)">印</button>
+            </form>
+          </section>
+
+          <!-- Settings Panel (Linh Thạch) -->
+          <section id="panel-settings" class="tab-panel">
+            <div class="field-group">
+              <label for="select-llm-provider">Nguồn trí tuệ AI</label>
+              <select id="select-llm-provider">
+                <option value="local_pc">PC Cục bộ (Ollama · 0đ, không cần API Key)</option>
+                <option value="gemini" selected>Gemini API (Live WebRTC + Flash)</option>
+                <option value="openai_compatible">OpenAI-Compatible / Server tự build (vLLM, LM Studio, OpenAI...)</option>
+              </select>
+            </div>
+
+            <div id="local-pc-settings-group" class="field-group hidden">
+              <label for="select-local-model">Model cục bộ (Ollama)</label>
+              <div class="key-status" id="local-ollama-status">Đang kiểm tra Ollama cục bộ...</div>
+              <div class="input-with-btn">
+                <select id="select-local-model">
+                  <option value="qwen2.5:3b" selected>qwen2.5:3b</option>
+                </select>
+                <button id="btn-refresh-local-models" class="pill-btn" type="button">Quét</button>
+              </div>
+
+              <label class="toggle-row">
+                <input id="toggle-local-tools" type="checkbox" checked />
+                <span>Bật gọi công cụ điều khiển Windows (Function Calling)</span>
+              </label>
+
+              <label class="toggle-row">
+                <input id="toggle-local-vision" type="checkbox" />
+                <span>Model hỗ trợ nhìn ảnh màn hình (Vision)</span>
+              </label>
+
+              <button id="btn-test-local-ollama" class="pill-btn active-jade" type="button">Kiểm tra kết nối PC (Ollama)</button>
+            </div>
+
+            <div id="gemini-settings-group" class="field-group">
+              <label for="input-api-key">Gemini API Key (Linh Thạch)</label>
+              <div class="key-status" id="api-key-status">Chưa nạp khóa</div>
+              <div class="input-with-btn">
+                <input
+                  id="input-api-key"
+                  type="password"
+                  placeholder="Dán AIza... (hoặc dùng biến GEMINI_API_KEY)"
+                  autocomplete="off"
+                />
+                <button id="btn-clear-key" class="pill-btn" type="button">Xóa</button>
+              </div>
+            </div>
+
+            <div id="openai-settings-group" class="field-group hidden">
+              <label for="input-openai-url">Base URL (chuẩn OpenAI /v1)</label>
+              <input
+                id="input-openai-url"
+                type="text"
+                value="http://localhost:11434/v1"
+                placeholder="http://localhost:11434/v1"
+                autocomplete="off"
+              />
+
+              <label for="input-openai-model">Tên Model</label>
+              <input
+                id="input-openai-model"
+                type="text"
+                value="qwen2.5:7b"
+                placeholder="qwen2.5:7b, gpt-4o-mini, deepseek-chat..."
+                autocomplete="off"
+              />
+
+              <label for="input-openai-key">API Key (để trống nếu chạy local)</label>
+              <div class="key-status" id="openai-key-status">Không dùng khóa (chế độ local)</div>
+              <div class="input-with-btn">
+                <input
+                  id="input-openai-key"
+                  type="password"
+                  placeholder="sk-... (bỏ trống với Ollama / LM Studio)"
+                  autocomplete="off"
+                />
+                <button id="btn-clear-openai-key" class="pill-btn" type="button">Xóa</button>
+              </div>
+
+              <label class="toggle-row">
+                <input id="toggle-openai-tools" type="checkbox" checked />
+                <span>Bật gọi công cụ điều khiển Windows (Function Calling)</span>
+              </label>
+
+              <label class="toggle-row">
+                <input id="toggle-openai-vision" type="checkbox" />
+                <span>Model hỗ trợ nhìn ảnh màn hình (Vision / image_url)</span>
+              </label>
+
+              <button id="btn-test-openai" class="pill-btn active-jade" type="button">Kiểm tra kết nối LLM</button>
+            </div>
+
+            <div class="field-group">
+              <label for="select-voice-style">Phong cách giọng cổ phong</label>
+              <select id="select-voice-style">
+                <option value="guofeng_zh" selected>Thuần cổ phong Trung Quốc (古风中文 · mặc định)</option>
+                <option value="guofeng_vi">Việt ngữ cổ trang Trung Quốc (lồng tiếng tiên hiệp)</option>
+                <option value="guofeng_bilingual">Song ngữ Trung–Việt cổ phong (mở câu Hoa ngữ)</option>
+              </select>
+            </div>
+
+            <div class="field-group">
+              <label for="select-voice-preset">Giọng nữ Khí Linh (mặc định Xiaoxiao Mainland)</label>
+              <div class="input-with-btn">
+                <select id="select-voice-preset">
+                  <optgroup label="Microsoft Neural (Xiaoxiao · Khuyên dùng)">
+                    <option value="zh-CN-XiaoxiaoNeural" selected>Xiaoxiao (Natural) (Mainland) — mặc định</option>
+                    <option value="zh-CN-XiaoyiNeural">Xiaoyi (Natural) (Mainland) — Tiểu Nghệ trẻ trung</option>
+                    <option value="vi-VN-HoaiMyNeural">Hoài My (Natural) — Nữ Việt Nam chuẩn</option>
+                  </optgroup>
+                  <optgroup label="Gemini Live (tích hợp trực tiếp)">
+                    <option value="Vindemiatrix">Vindemiatrix — Thanh cao, tiên tử (333 Hz)</option>
+                    <option value="Leda">Leda — Trẻ trung, trong trẻo (242 Hz)</option>
+                    <option value="Kore">Kore — Điềm tĩnh, uy nghi (229 Hz)</option>
+                    <option value="Aoede">Aoede — Bay bổng, thanh thoát (226 Hz)</option>
+                    <option value="Achernar">Achernar — Mềm mại, thoát tục</option>
+                    <option value="Sulafat">Sulafat — Ấm áp, trang nhã</option>
+                    <option value="Zephyr">Zephyr — Sáng trong, thanh lịch</option>
+                    <option value="Despina">Despina — Mượt mà, khoan thai</option>
+                    <option value="Callirrhoe">Callirrhoe — Êm dịu, nhẹ nhàng</option>
+                  </optgroup>
+                </select>
+                <button id="btn-preview-voice" class="pill-btn" type="button" title="Nghe thử giọng Xiaoxiao ngay">Thử giọng</button>
+              </div>
+            </div>
+
+            <label class="toggle-row">
+              <input id="toggle-ethereal-voice" type="checkbox" checked />
+              <span>Vang âm Khí Linh tiên hiệp (hiệu ứng điện cổ)</span>
+            </label>
+
+            <div class="field-group">
+              <label for="select-thinking">Cảnh giới suy luận (thinking_level)</label>
+              <select id="select-thinking">
+                <option value="minimal">Tối giản (phản hồi nhanh nhất)</option>
+                <option value="low" selected>Thấp (cân bằng — khuyên dùng)</option>
+                <option value="medium">Trung bình (suy luận sâu hơn)</option>
+              </select>
+            </div>
+
+            <div class="field-group">
+              <label for="input-vision-interval">Nhịp Thiên Nhãn (ms / khung hình)</label>
+              <input id="input-vision-interval" type="number" min="800" max="5000" step="100" value="1500" />
+            </div>
+
+            <label class="toggle-row">
+              <input id="toggle-sfx" type="checkbox" checked />
+              <span>Âm thanh khánh ngọc cổ phong (SFX)</span>
+            </label>
+
+            <label class="toggle-row">
+              <input id="toggle-confirm" type="checkbox" checked />
+              <span>Hiện Ấn Thẩm Duyệt trước khi chạy lệnh nhạy cảm</span>
+            </label>
+
+            <label class="toggle-row">
+              <input id="toggle-autolaunch" type="checkbox" checked />
+              <span>Tự khởi chạy nền cùng Windows</span>
+            </label>
+
+            <label class="toggle-row">
+              <input id="toggle-start-hidden" type="checkbox" />
+              <span>Khởi động ẩn gọn ở khay hệ thống (gọi bằng Alt+Space)</span>
+            </label>
+
+            <label class="toggle-row">
+              <input id="toggle-wake-word" type="checkbox" checked />
+              <span>Nghe khẩu lệnh rảnh tay offline (0đ API)</span>
+            </label>
+
+            <div class="field-group">
+              <label for="input-wake-phrases">Khẩu lệnh đánh thức (cách nhau bằng dấu phẩy)</label>
+              <input id="input-wake-phrases" type="text" value="Tiểu Cơ, Tiểu Linh" placeholder="Tiểu Cơ, Tiểu Linh" />
+            </div>
+
+            <div class="field-group">
+              <label for="input-ready-greeting">Câu chào khi sẵn sàng</label>
+              <input
+                id="input-ready-greeting"
+                type="text"
+                value="Hệ thống Thiên Cơ đã sẵn sàng."
+                placeholder="Hệ thống Thiên Cơ đã sẵn sàng."
+              />
+            </div>
+
+            <label class="toggle-row">
+              <input id="toggle-auto-greet" type="checkbox" checked />
+              <span>Tự cất tiếng chào sẵn sàng khi đánh thức</span>
+            </label>
+
+            <div class="field-group">
+              <label for="input-auto-sleep">Tự tĩnh tọa sau (giây im lặng, 0 = không tắt)</label>
+              <input id="input-auto-sleep" type="number" min="0" max="600" step="10" value="90" />
+            </div>
+
+            <div class="settings-actions">
+              <button id="btn-save-settings" class="pill-btn primary" type="button">Lưu Linh Thạch</button>
+              <button id="btn-quit-app" class="pill-btn danger" type="button">Thoát</button>
+            </div>
+          </section>
+        </div>
+
+        <!-- Bottom 3D Rosewood & Antique Bronze Scroll Roller -->
+        <div class="scroll-roller scroll-roller-bottom" aria-hidden="true">
+          <span class="rod-cap rod-cap-left"></span>
+          <span class="rod-shaft"></span>
+          <span class="rod-cap rod-cap-right"></span>
+          <!-- 3D Swaying Cinnabar Silk Tassel -->
+          <div class="silk-tassel">
+            <span class="tassel-cord"></span>
+            <span class="tassel-knot"></span>
+            <span class="tassel-fringe"></span>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Confirmation Seal Modal (Ấn Thẩm Duyệt) -->
+    <div id="confirm-modal" class="interactive-zone confirm-modal hidden" role="dialog" aria-modal="true">
+      <div class="confirm-card">
+        <svg class="corner corner-tl" viewBox="0 0 22 22" aria-hidden="true">
+          <path d="M1,21 L1,1 L21,1 M5,16 L5,5 L16,5" fill="none" stroke="currentColor" stroke-width="1.4" />
+        </svg>
+        <svg class="corner corner-tr" viewBox="0 0 22 22" aria-hidden="true">
+          <path d="M21,21 L21,1 L1,1 M17,16 L17,5 L6,5" fill="none" stroke="currentColor" stroke-width="1.4" />
+        </svg>
+        <svg class="corner corner-bl" viewBox="0 0 22 22" aria-hidden="true">
+          <path d="M1,1 L1,21 L21,21 M5,6 L5,17 L16,17" fill="none" stroke="currentColor" stroke-width="1.4" />
+        </svg>
+        <svg class="corner corner-br" viewBox="0 0 22 22" aria-hidden="true">
+          <path d="M21,1 L21,21 L1,21 M17,6 L17,17 L6,17" fill="none" stroke="currentColor" stroke-width="1.4" />
+        </svg>
+        <div class="confirm-seal">印</div>
+        <h3 id="confirm-title">Ấn Thẩm Duyệt</h3>
+        <p id="confirm-detail">Thiên Cơ xin phép chủ nhân trước khi thi triển lệnh này.</p>
+        <pre id="confirm-code"></pre>
+        <div class="confirm-actions">
+          <button id="btn-confirm-deny" class="pill-btn danger" type="button">Từ chối</button>
+          <button id="btn-confirm-approve" class="pill-btn primary" type="button">Chuẩn tấu</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
