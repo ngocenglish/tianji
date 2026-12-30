@@ -239,7 +239,7 @@ export class OverlayCanvas {
 
       // Floating Xuan-paper calligraphy label tag with tapered brush underline
       if (item.label) {
-        ctx.font = "600 12px 'Palatino Linotype', 'Segoe UI', serif";
+        ctx.font = "600 12px 'Be Vietnam Pro', 'Noto Serif', 'Segoe UI Variable Text', sans-serif";
         const metrics = ctx.measureText(item.label);
         const padX = 10;
         const sealDotSpace = 13;
@@ -321,7 +321,7 @@ export class OverlayCanvas {
       ctx.roundRect(-28, -28, 56, 56, 5);
       ctx.stroke();
       ctx.fillStyle = "#f7f2e8";
-      ctx.font = "bold 36px 'Palatino Linotype', 'Microsoft YaHei', serif";
+      ctx.font = "400 42px 'Ma Shan Zheng', 'Noto Serif SC', 'SimSun', serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText("封", 0, 2);

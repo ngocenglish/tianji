@@ -46,6 +46,22 @@ export function splitZhAndVi(raw: string): {
     };
   }
 
+  // Also support bare "||" separator when CJK text precedes it (e.g. from Qwen 27B)
+  const bareIdx = trimmed.indexOf("||");
+  if (bareIdx > 0) {
+    const left = trimmed.slice(0, bareIdx).trim();
+    const right = trimmed
+      .slice(bareIdx + 2)
+      .replace(/^VI\s*\|\|\s*/i, "")
+      .trim();
+    if (left && right && hasCjkCharacters(left)) {
+      return {
+        spokenZh: left,
+        viSubtitle: right
+      };
+    }
+  }
+
   return {
     spokenZh: trimmed,
     viSubtitle: lookupKnownViTranslation(trimmed)

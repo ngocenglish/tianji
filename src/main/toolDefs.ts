@@ -54,6 +54,84 @@ export const TIANJI_TOOLS: FunctionToolDeclaration[] = [
   },
   {
     type: "function",
+    name: "play_youtube",
+    description:
+      "Tìm và PHÁT NGAY bài hát, nhạc, MV hoặc video trên YouTube bằng cách mở thẳng video khớp nhất trong trình duyệt (không dừng lại ở trang danh sách tìm kiếm).",
+    parameters: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "Tên bài hát, ca sĩ hoặc nội dung video cần phát trên YouTube."
+        },
+        index: {
+          type: "number",
+          description: "Số thứ tự video trong danh sách kết quả (1 đến 5, mặc định 1)."
+        }
+      },
+      required: ["query"]
+    }
+  },
+  {
+    type: "function",
+    name: "media_control",
+    description:
+      "Điều khiển phát nhạc/video trên YouTube (tự động focus cửa sổ YouTube để gửi phím tắt chuẩn) hoặc trình phát Windows: chuyển bài/next bài tiếp theo trên YouTube (next_track), bài trước (prev_track), tạm dừng/phát tiếp (play_pause), dừng hẳn (stop), tua tới/nhanh (seek_forward), tua lùi (seek_backward), toàn màn hình (fullscreen), tắt tiếng video (mute_video).",
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: [
+            "play_pause",
+            "next_track",
+            "prev_track",
+            "stop",
+            "seek_forward",
+            "seek_backward",
+            "fullscreen",
+            "mute_video"
+          ],
+          description: "Hành động điều khiển media."
+        },
+        steps: {
+          type: "number",
+          description: "Số nấc tua khi dùng seek_forward/seek_backward (1..6, mỗi nấc = 10 giây, mặc định 1)."
+        }
+      },
+      required: ["action"]
+    }
+  },
+  {
+    type: "function",
+    name: "browser_tab_action",
+    description:
+      "Điều khiển nhanh tab và trang đang mở trên trình duyệt (Chrome/Edge/YouTube): mở tab mới, đóng tab, chuyển tab kế/trước, mở lại tab vừa đóng, tải lại trang, quay lại/tiến tới, cuộn xuống/lên.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: [
+            "new_tab",
+            "close_tab",
+            "next_tab",
+            "prev_tab",
+            "reopen_tab",
+            "refresh",
+            "back",
+            "forward",
+            "scroll_down",
+            "scroll_up"
+          ],
+          description: "Hành động tab/cuộn trang trên trình duyệt."
+        }
+      },
+      required: ["action"]
+    }
+  },
+  {
+    type: "function",
     name: "manage_window",
     description:
       "Điều khiển cửa sổ ứng dụng đang mở (đưa lên trước, thu nhỏ, phóng to, khôi phục) theo một phần tiêu đề cửa sổ.",
@@ -138,15 +216,64 @@ export const TIANJI_TOOLS: FunctionToolDeclaration[] = [
     type: "function",
     name: "capture_screen_context",
     description:
-      "Chụp ảnh màn hình chính hiện tại (gửi ngay khung hình vào phiên live) và tùy chọn đọc danh sách phần tử UI Automation của cửa sổ đang mở kèm tọa độ chuẩn hóa 0..1000. Luôn gọi hàm này trước khi định vị nút bấm hoặc đánh dấu vị trí trên màn hình.",
+      "Chụp ảnh màn hình chính có đánh số Set-of-Mark ([1], [2], [3]...) lên các nút bấm, ô nhập, liên kết, tab đang hiển thị kèm bảng danh sách phần tử để dùng click_element / type_into_element. Luôn gọi hàm này trước khi thao tác GUI trên màn hình.",
     parameters: {
       type: "object",
       properties: {
         include_ui_elements: {
           type: "boolean",
-          description: "Có trích xuất danh sách nút/ô nhập từ Windows UI Automation hay không (mặc định true)."
+          description: "Có quét UI Automation và đánh số Set-of-Mark hay không (mặc định true)."
         }
       }
+    }
+  },
+  {
+    type: "function",
+    name: "click_element",
+    description:
+      "Nhấp chuột chính xác vào phần tử đã đánh số [id] trên ảnh Set-of-Mark mới nhất từ capture_screen_context (chính xác hơn đoán tọa độ pixel). Sau khi click tự động chụp lại màn hình mới để kiểm chứng.",
+    parameters: {
+      type: "object",
+      properties: {
+        id: {
+          type: "number",
+          description: "Số thứ tự phần tử [id] từ bảng Set-of-Mark mới nhất."
+        },
+        action: {
+          type: "string",
+          enum: ["click", "double_click", "right_click"],
+          description: "Loại nhấp chuột (mặc định click)."
+        }
+      },
+      required: ["id"]
+    }
+  },
+  {
+    type: "function",
+    name: "type_into_element",
+    description:
+      "Nhấp vào ô nhập liệu đã đánh số [id] trên ảnh Set-of-Mark, tùy chọn xóa nội dung cũ, dán văn bản tiếng Việt Unicode, và tùy chọn nhấn Enter. Sau khi gõ tự động chụp lại màn hình mới để kiểm chứng.",
+    parameters: {
+      type: "object",
+      properties: {
+        id: {
+          type: "number",
+          description: "Số thứ tự ô nhập liệu [id] từ bảng Set-of-Mark mới nhất."
+        },
+        text: {
+          type: "string",
+          description: "Văn bản cần nhập (hỗ trợ tiếng Việt đầy đủ)."
+        },
+        clear_first: {
+          type: "boolean",
+          description: "Có nhấn Ctrl+A xóa nội dung cũ trước khi gõ hay không (mặc định true)."
+        },
+        press_enter: {
+          type: "boolean",
+          description: "Có nhấn Enter sau khi nhập xong hay không (mặc định false)."
+        }
+      },
+      required: ["id", "text"]
     }
   },
   {
@@ -238,6 +365,116 @@ export const TIANJI_TOOLS: FunctionToolDeclaration[] = [
         }
       },
       required: ["action"]
+    }
+  },
+  {
+    type: "function",
+    name: "remember_fact",
+    description:
+      "Lưu ghi nhớ dài hạn về sở thích, thói quen, tên riêng, đường dẫn thư mục làm việc hoặc thông tin quan trọng của chủ nhân.",
+    parameters: {
+      type: "object",
+      properties: {
+        key: { type: "string", description: "Khóa ngắn gọn (ví dụ: nhac_yeu_thich, thu_muc_du_an)." },
+        value: { type: "string", description: "Nội dung cần ghi nhớ." },
+        category: { type: "string", description: "Nhóm ghi nhớ: preference, habit, project, profile." }
+      },
+      required: ["key", "value"]
+    }
+  },
+  {
+    type: "function",
+    name: "recall_memory",
+    description: "Tra cứu các ghi nhớ dài hạn đã lưu về chủ nhân theo từ khóa (để trống để xem gần nhất).",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Từ khóa tìm kiếm." }
+      }
+    }
+  },
+  {
+    type: "function",
+    name: "save_routine",
+    description: "Lưu một thói quen/macro nhiều bước để lần sau gọi chạy tức thì không cần suy luận.",
+    parameters: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Tên thói quen." },
+        triggers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Các câu khẩu lệnh kích hoạt tiếng Việt."
+        },
+        steps: {
+          type: "array",
+          items: { type: "object" },
+          description: "Danh sách bước { tool, args }."
+        }
+      },
+      required: ["name", "triggers", "steps"]
+    }
+  },
+  {
+    type: "function",
+    name: "run_routine",
+    description: "Chạy ngay một thói quen/macro đã lưu theo id hoặc tên.",
+    parameters: {
+      type: "object",
+      properties: {
+        name_or_id: { type: "string", description: "ID hoặc tên routine." }
+      },
+      required: ["name_or_id"]
+    }
+  },
+  {
+    type: "function",
+    name: "browser_navigate",
+    description: "Điều hướng tab đang mở trong Chrome chế độ Skydive (CDP :9222) tới một URL http/https.",
+    parameters: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "URL đầy đủ bắt đầu bằng https:// hoặc http://." }
+      },
+      required: ["url"]
+    }
+  },
+  {
+    type: "function",
+    name: "browser_read_page",
+    description: "Đọc trực tiếp DOM các nút, liên kết, ô nhập trên tab đang mở của Chrome Skydive (CDP :9222) kèm số thứ tự [id].",
+    parameters: {
+      type: "object",
+      properties: {
+        limit: { type: "number", description: "Số phần tử tối đa (mặc định 50)." }
+      }
+    }
+  },
+  {
+    type: "function",
+    name: "browser_click",
+    description: "Click trực tiếp phần tử web DOM [id] từ browser_read_page trong Chrome Skydive (CDP :9222).",
+    parameters: {
+      type: "object",
+      properties: {
+        id: { type: "number", description: "ID phần tử web từ browser_read_page." }
+      },
+      required: ["id"]
+    }
+  },
+  {
+    type: "function",
+    name: "browser_type",
+    description: "Nhập văn bản trực tiếp vào ô input/textarea web DOM [id] từ browser_read_page trong Chrome Skydive (CDP :9222).",
+    parameters: {
+      type: "object",
+      properties: {
+        id: { type: "number", description: "ID ô nhập từ browser_read_page." },
+        text: { type: "string", description: "Nội dung cần nhập." },
+        clear_first: { type: "boolean", description: "Xóa nội dung cũ trước khi nhập (mặc định true)." },
+        press_enter: { type: "boolean", description: "Nhấn Enter / submit form sau khi nhập (mặc định false)." }
+      },
+      required: ["id", "text"]
     }
   },
   {

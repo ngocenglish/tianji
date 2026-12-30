@@ -16,21 +16,34 @@ import type {
   HighlightPayload,
   TianjiConfigUpdate
 } from "../shared/types";
-import { getPublicConfig, updateConfig } from "./config";
+import { shouldUseSkydiveVision } from "../shared/skydiveRouter";
+import { getPublicConfig, resolveApiKey, updateConfig } from "./config";
 import { synthesizeEdgeSpeech } from "./edgeTts";
+import { getCdpStatus, launchDebugChrome } from "./cdpBrowser";
 import {
   createLiveSession,
   listChineseAndVietnameseVoices,
   runTextCommandTurn,
+  transcribeAudioWithGemini,
   translateChineseToVietnamese
 } from "./gemini";
 import { getLocalOllamaStatus } from "./localOllama";
 import {
+  encodeFloat32ToWavBuffer,
   ensureLocalSttRunning,
   getLocalSttStatus,
+  restartLocalSttIfNeeded,
+  setPreferredSttModel,
   stopLocalSttServer,
   transcribeWithLocalStt
 } from "./localStt";
+import { findMatchingRoutine, loadMemoryStore } from "./memoryStore";
+import {
+  getTelemetrySummary,
+  recordSttLatency,
+  recordTurnMetric
+} from "./telemetry";
+import { stopWinAgent } from "./winAgent";
 import {
   resetOpenAIHistory,
   runOpenAICommandTurn,
@@ -367,9 +380,13 @@ function setupShortcuts(): void {
 function setupIpc(): void {
   ipcMain.handle("config:get", () => getPublicConfig());
   ipcMain.handle("config:save", (_ev, update: TianjiConfigUpdate) => {
+    const prev = getPublicConfig();
     const saved = updateConfig(update);
     if (typeof update.autoLaunch === "boolean") {
       applyAutoLaunch(saved.autoLaunch);
+    }
+    if (update.sttModel !== undefined && update.sttModel !== prev.sttModel) {
+      void restartLocalSttIfNeeded(saved.sttModel);
     }
     refreshTrayMenu();
     return saved;
@@ -382,7 +399,7 @@ function setupIpc(): void {
   });
   ipcMain.handle(
     "gemini:text-turn",
-    (_ev, text: string, includeScreen?: boolean) => {
+    async (_ev, text: string, includeScreen?: boolean) => {
       const toolRunner = (name: string, args: Record<string, unknown>) =>
         executeTool(name, args, {
           emitHighlight,
@@ -392,11 +409,92 @@ function setupIpc(): void {
             sendToRenderer("safety:killed", { killed: true, reason });
           }
         });
-      const provider = getPublicConfig().llmProvider;
-      if (provider === "local_pc" || provider === "openai_compatible") {
-        return runOpenAICommandTurn(text, toolRunner, Boolean(includeScreen));
+      const cfg = getPublicConfig();
+      const tStart = Date.now();
+
+      // 0ms fast-path for saved routines/macros
+      const matchedRoutine = findMatchingRoutine(text);
+      if (matchedRoutine) {
+        const executed: string[] = [];
+        for (const step of matchedRoutine.steps) {
+          executed.push(step.tool);
+          await toolRunner(step.tool, step.args || {});
+        }
+        recordTurnMetric({
+          llmMs: Date.now() - tStart,
+          llmEngine: `routine:${matchedRoutine.id}`,
+          toolCount: executed.length,
+          fastPath: true
+        });
+        sendToRenderer("telemetry:updated", getTelemetrySummary());
+        return {
+          reply: cfg.voiceStyle === "guofeng_zh" ? matchedRoutine.replyZh : matchedRoutine.replyVi,
+          viSubtitle: cfg.voiceStyle === "guofeng_zh" ? matchedRoutine.replyVi : undefined,
+          toolsExecuted: executed
+        };
       }
-      return runTextCommandTurn(text, toolRunner);
+
+      const onProgress = (msg: string) => sendToRenderer("agent:progress", msg);
+      const onSpeechChunk = (sentence: string) => sendToRenderer("agent:speech-chunk", sentence);
+      const useVision = shouldUseSkydiveVision(
+        text,
+        Boolean(includeScreen),
+        cfg.skydiveMode
+      );
+
+      let result;
+      let engineLabel: string = cfg.llmProvider;
+      if (useVision) {
+        if (
+          cfg.skydiveMode === "auto" &&
+          cfg.llmProvider === "openai_compatible" &&
+          cfg.openaiSupportsVision
+        ) {
+          engineLabel = `${cfg.openaiModel}-vision`;
+          result = await runOpenAICommandTurn(text, toolRunner, true, {
+            onProgress,
+            onSpeechChunk
+          });
+        } else if (
+          cfg.skydiveMode === "gemini_vision" ||
+          (cfg.skydiveMode === "auto" && Boolean(resolveApiKey()))
+        ) {
+          engineLabel = "gemini-3.5-flash-vision";
+          result = await runTextCommandTurn(text, toolRunner, {
+            includeScreen: true,
+            onProgress
+          });
+        } else if (cfg.skydiveMode === "local_vision" || cfg.llmProvider === "local_pc") {
+          engineLabel = cfg.localVisionModel || "qwen2.5vl:3b";
+          result = await runOpenAICommandTurn(text, toolRunner, true, {
+            forceLocalVision: true,
+            onProgress,
+            onSpeechChunk
+          });
+        } else {
+          result = await runOpenAICommandTurn(text, toolRunner, Boolean(includeScreen), {
+            onProgress,
+            onSpeechChunk
+          });
+        }
+      } else if (cfg.llmProvider === "local_pc" || cfg.llmProvider === "openai_compatible") {
+        engineLabel = cfg.llmProvider === "local_pc" ? cfg.localModel : cfg.openaiModel;
+        result = await runOpenAICommandTurn(text, toolRunner, Boolean(includeScreen), {
+          onProgress,
+          onSpeechChunk
+        });
+      } else {
+        engineLabel = "gemini-3.5-flash";
+        result = await runTextCommandTurn(text, toolRunner, { onProgress });
+      }
+
+      recordTurnMetric({
+        llmMs: Date.now() - tStart,
+        llmEngine: engineLabel,
+        toolCount: result.toolsExecuted.length
+      });
+      sendToRenderer("telemetry:updated", getTelemetrySummary());
+      return result;
     }
   );
   ipcMain.handle("gemini:translate-vi", (_ev, zhText: string) => {
@@ -416,22 +514,46 @@ function setupIpc(): void {
   ipcMain.handle("stt:status", () => getLocalSttStatus());
   ipcMain.handle(
     "stt:transcribe",
-    (_ev, samples: Float32Array | ArrayBufferView, mode: "wake" | "command", wakePhrases: string[]) => {
-      const floatSamples =
-        samples instanceof Float32Array
-          ? samples
-          : new Float32Array(
-              samples.buffer,
-              samples.byteOffset,
-              Math.floor(samples.byteLength / 4)
-            );
-      return transcribeWithLocalStt(
-        floatSamples,
-        mode === "command" ? "command" : "wake",
-        Array.isArray(wakePhrases) ? wakePhrases : []
-      );
+    async (_ev, samples: Float32Array | ArrayBufferView, mode: "wake" | "command", wakePhrases: string[]) => {
+      const byteLen = samples.byteLength - (samples.byteLength % 4);
+      const copy = new Uint8Array(byteLen);
+      copy.set(new Uint8Array(samples.buffer, samples.byteOffset, byteLen));
+      const floatSamples = new Float32Array(copy.buffer);
+      const safeMode = mode === "command" ? "command" : "wake";
+      const safePhrases = Array.isArray(wakePhrases) ? wakePhrases : [];
+      const cfg = getPublicConfig();
+      const t0 = Date.now();
+
+      // Ultra-fast Gemini Flash STT (~0.6s) for awakened commands when configured & key available;
+      // keep idle wake-word listening 100% offline 0đ!
+      if (safeMode === "command" && cfg.sttModel === "gemini_flash" && resolveApiKey()) {
+        try {
+          const wavBuf = encodeFloat32ToWavBuffer(floatSamples, 16_000);
+          const text = await transcribeAudioWithGemini(wavBuf, safeMode, safePhrases);
+          recordSttLatency(Date.now() - t0, "gemini-flash-stt");
+          return { text, engine: "gemini-flash-stt" };
+        } catch {
+          // Graceful fallback to local whisper-server
+        }
+      }
+
+      const res = await transcribeWithLocalStt(floatSamples, safeMode, safePhrases);
+      recordSttLatency(Date.now() - t0, res.engine);
+      return res;
     }
   );
+  ipcMain.handle("telemetry:get", () => getTelemetrySummary());
+  ipcMain.handle("memory:overview", async () => {
+    const store = loadMemoryStore();
+    const cdp = await getCdpStatus();
+    return {
+      factCount: store.facts.length,
+      routineNames: store.routines.map((r) => r.name),
+      cdpConnected: cdp.connected,
+      cdpUrl: cdp.activeUrl
+    };
+  });
+  ipcMain.handle("browser:launch-debug", () => launchDebugChrome());
   ipcMain.handle("chat:reset-history", () => {
     resetOpenAIHistory();
   });
@@ -503,6 +625,7 @@ if (gotSingleInstanceLock) {
     setupShortcuts();
 
     if (cfg.wakeWordEnabled) {
+      setPreferredSttModel(cfg.sttModel);
       void ensureLocalSttRunning();
     }
 
@@ -518,6 +641,7 @@ if (gotSingleInstanceLock) {
   });
 
   app.on("will-quit", () => {
+    stopWinAgent();
     stopLocalSttServer();
     globalShortcut.unregisterAll();
     for (const [, resolve] of pendingConfirmations) {

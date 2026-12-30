@@ -4,6 +4,12 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>TianJi · 天机</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Ma+Shan+Zheng&family=Noto+Serif+SC:wght@500;600;700&family=Noto+Serif:ital,wght@0,500;0,600;0,700;1,400&display=swap"
+    />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
@@ -122,6 +128,8 @@
 
             <div id="notice-banner" class="notice-banner hidden"></div>
 
+            <div id="telemetry-strip" class="telemetry-strip hidden"></div>
+
             <div id="transcript-feed" class="transcript-feed">
               <div class="transcript-empty">
                 Nói <strong>“Tiểu Cơ”</strong> hoặc <strong>“Tiểu Linh”</strong> để đánh thức rảnh tay (offline 0đ API), hoặc nhấn <strong>Đánh thức</strong> / <code>Alt+Space</code>. Nhấn <strong>✦</strong> để thử hiệu ứng linh trận 3D ngay lập tức.
@@ -229,6 +237,32 @@
               </label>
 
               <button id="btn-test-openai" class="pill-btn active-jade" type="button">Kiểm tra kết nối LLM</button>
+            </div>
+
+            <div class="field-group">
+              <label for="select-skydive-mode">Chế độ Skydive (Nhìn màn hình & tự bấm đa bước)</label>
+              <select id="select-skydive-mode">
+                <option value="auto" selected>Tự động (ưu tiên Vision của nguồn AI hiện tại / Gemini 3.5)</option>
+                <option value="gemini_vision">Luôn dùng Gemini 3.5 Flash Vision (thông minh nhất)</option>
+                <option value="local_vision">Luôn dùng PC Cục bộ (qwen2.5vl:3b · 0đ)</option>
+                <option value="off">Tắt tự động nhìn màn hình</option>
+              </select>
+            </div>
+
+            <div class="field-group">
+              <label for="select-stt-model">Mô hình nghe giọng nói (STT cục bộ)</label>
+              <select id="select-stt-model">
+                <option value="gemini_flash" selected>Siêu nhanh & chuẩn (~1.6s) — Gemini 3.5 Flash Lite (Wake offline 0đ)</option>
+                <option value="fast_small">Nhanh cục bộ (~1.5s) — Whisper Small Q5</option>
+                <option value="accurate_turbo">Chuẩn nhất cục bộ (~7s) — Large-v3-Turbo</option>
+                <option value="phowhisper">Thuần Việt cục bộ (~1.8s) — PhoWhisper Small</option>
+              </select>
+            </div>
+
+            <div class="field-group">
+              <label>Trí nhớ, Thói quen & Trình duyệt Skydive (CDP)</label>
+              <div class="key-status" id="memory-cdp-status">Đang tải thông tin trí nhớ & CDP...</div>
+              <button id="btn-launch-cdp" class="pill-btn" type="button">Mở Chrome chế độ Skydive (CDP)</button>
             </div>
 
             <div class="field-group">

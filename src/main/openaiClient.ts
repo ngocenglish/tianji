@@ -17,9 +17,12 @@ import {
   stripThinkingTags,
   type OpenAIChatMessage
 } from "./openaiCore";
+import { formatMemoriesForPrompt, loadMemoryStore } from "./memoryStore";
 import { buildSystemPrompt } from "./promptBuilder";
 import { captureCompressedScreenFrame } from "./screenCapture";
 import { TIANJI_TOOLS } from "./toolDefs";
+import { captureSetOfMark, formatMarkedElementsTable } from "./winAgent";
+import { registerCapturedElements } from "./windowsTools";
 
 let conversationHistory: OpenAIChatMessage[] = [];
 
@@ -64,16 +67,31 @@ export function resetOpenAIHistory(): void {
   conversationHistory = [];
 }
 
+export interface OpenAITurnOptions {
+  forceLocalVision?: boolean;
+  onProgress?: (msg: string) => void;
+  onSpeechChunk?: (sentence: string) => void;
+}
+
 export async function runOpenAICommandTurn(
   userText: string,
   toolRunner: (
     name: string,
     args: Record<string, unknown>
   ) => Promise<ToolExecutionResult>,
-  includeScreen = false
+  includeScreen = false,
+  options: OpenAITurnOptions = {}
 ): Promise<TextCommandFallbackResult> {
   const cfg = getPublicConfig();
-  const endpoint = resolveEndpoint(cfg);
+  const endpoint = resolveEndpoint(
+    cfg,
+    options.forceLocalVision ? "local_pc" : undefined
+  );
+  if (options.forceLocalVision) {
+    endpoint.model = cfg.localVisionModel || "qwen2.5vl:3b";
+    endpoint.supportsVision = true;
+    endpoint.supportsTools = true;
+  }
 
   if (endpoint.isLocal) {
     const running = await ensureLocalOllamaRunning();
@@ -84,24 +102,41 @@ export async function runOpenAICommandTurn(
     }
   }
 
+  const mem = loadMemoryStore();
   const basePrompt = buildSystemPrompt({
     wakePhrases: cfg.wakePhrases,
     readyGreeting: cfg.readyGreeting,
-    voiceStyle: cfg.voiceStyle
+    voiceStyle: cfg.voiceStyle,
+    memoryContext: formatMemoriesForPrompt(mem.facts, mem.routines)
   });
 
   const systemPrompt =
     cfg.voiceStyle === "guofeng_zh"
-      ? `${basePrompt}\n\nĐịnh dạng bắt buộc:\n- Trả lời trực tiếp câu hỏi hoặc mệnh lệnh của chủ nhân bằng tiếng Trung cổ phong tự nhiên (KHÔNG lặp lại câu chào sẵn sàng nếu chủ nhân hỏi việc khác).\n- Trả lời đúng 1 dòng theo mẫu: <câu trả lời tiếng Trung cổ phong> ||VI|| <bản dịch tiếng Việt ngắn gọn của câu trả lời đó>\n- Ví dụ: 谨遵主命，已为主人打开。 ||VI|| Tuân lệnh chủ nhân, đã mở giúp người.`
+      ? `${basePrompt}\n\nĐịnh dạng bắt buộc:\n- CHỈ sau khi đã gọi tool xong (hoặc khi chủ nhân chỉ trò chuyện không cần thao tác máy), mới trả lời đúng 1 dòng theo mẫu: <câu trả lời tiếng Trung cổ phong> ||VI|| <bản dịch tiếng Việt ngắn gọn của câu trả lời đó>\n- Trả lời trực tiếp kết quả thực tế (nếu tool báo lỗi thì nói rõ lỗi, không bịa thành công).`
       : basePrompt;
 
   let initialScreenBase64: string | undefined;
+  let effectiveUserText = userText;
   if (includeScreen && endpoint.supportsVision) {
+    options.onProgress?.("Thiên Nhãn đang quét màn hình Set-of-Mark...");
     try {
-      const frame = await captureCompressedScreenFrame(44_000);
-      initialScreenBase64 = frame.base64;
+      const som = await captureSetOfMark({
+        includeUi: true,
+        drawMarks: true,
+        maxElements: 60,
+        maxWidth: 1280,
+        quality: 72
+      });
+      registerCapturedElements(som.elements, som.screenWidth, som.screenHeight);
+      initialScreenBase64 = som.imageBase64;
+      effectiveUserText = `${userText}\n\n[Cửa sổ hiện tại: "${som.activeWindow}"]\n[Danh sách phần tử Set-of-Mark]:\n${formatMarkedElementsTable(som.elements)}`;
     } catch {
-      // Optional screen attachment
+      try {
+        const frame = await captureCompressedScreenFrame(44_000);
+        initialScreenBase64 = frame.base64;
+      } catch {
+        // Optional screen attachment
+      }
     }
   }
 
@@ -111,12 +146,15 @@ export async function runOpenAICommandTurn(
     model: endpoint.model,
     systemPrompt,
     history: conversationHistory,
-    userText,
+    userText: effectiveUserText,
     tools: TIANJI_TOOLS,
     supportsTools: endpoint.supportsTools,
     supportsVision: endpoint.supportsVision,
     initialScreenBase64,
     timeoutMs: endpoint.timeoutMs,
+    maxHops: 10,
+    onProgress: options.onProgress,
+    onSpeechChunk: options.onSpeechChunk,
     fallbackReply:
       cfg.voiceStyle === "guofeng_zh" ? "天机已遵命完成。" : "Bản linh đã phụng mệnh thi triển.",
     fallbackViSubtitle:

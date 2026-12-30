@@ -13,6 +13,28 @@ export type VoiceStyle = "guofeng_vi" | "guofeng_bilingual" | "guofeng_zh";
 
 export type LlmProvider = "local_pc" | "gemini" | "openai_compatible";
 
+export type SkydiveMode = "auto" | "gemini_vision" | "local_vision" | "off";
+
+export type SttModelPref = "fast_small" | "accurate_turbo" | "phowhisper" | "gemini_flash";
+
+export interface TelemetrySummary {
+  turns: number;
+  lastSttMs?: number;
+  lastSttEngine?: string;
+  lastLlmMs?: number;
+  lastLlmEngine?: string;
+  lastTotalMs?: number;
+  lastToolCount?: number;
+  avgTotalMs?: number;
+}
+
+export interface MemoryOverview {
+  factCount: number;
+  routineNames: string[];
+  cdpConnected: boolean;
+  cdpUrl?: string;
+}
+
 export interface LocalOllamaStatus {
   installed: boolean;
   running: boolean;
@@ -41,6 +63,9 @@ export interface TianjiConfig {
   localModel: string;
   localSupportsTools: boolean;
   localSupportsVision: boolean;
+  skydiveMode: SkydiveMode;
+  localVisionModel: string;
+  sttModel: SttModelPref;
   hasApiKey: boolean;
   maskedApiKey: string;
   openaiBaseUrl: string;
@@ -70,6 +95,9 @@ export interface TianjiConfigUpdate {
   localModel?: string;
   localSupportsTools?: boolean;
   localSupportsVision?: boolean;
+  skydiveMode?: SkydiveMode;
+  localVisionModel?: string;
+  sttModel?: SttModelPref;
   apiKey?: string;
   clearApiKey?: boolean;
   openaiBaseUrl?: string;
@@ -188,6 +216,9 @@ export interface TianjiBridge {
     mode: "wake" | "command",
     wakePhrases: string[]
   ): Promise<LocalSttResult>;
+  getTelemetrySummary(): Promise<TelemetrySummary>;
+  getMemoryOverview(): Promise<MemoryOverview>;
+  launchDebugBrowser(): Promise<{ ok: boolean; message: string }>;
   resetChatHistory(): Promise<void>;
   captureScreenFrame(maxBytes?: number): Promise<ScreenFrameResult>;
   executeTool(name: string, args: Record<string, unknown>): Promise<ToolExecutionResult>;
@@ -207,6 +238,9 @@ export interface TianjiBridge {
   onOpenDrawer(callback: () => void): () => void;
   onBackgroundBoot(callback: (isBackground: boolean) => void): () => void;
   onConfigUpdated(callback: (cfg: TianjiConfig) => void): () => void;
+  onAgentProgress(callback: (status: string) => void): () => void;
+  onSpeechChunk(callback: (sentence: string) => void): () => void;
+  onTelemetryUpdated(callback: (summary: TelemetrySummary) => void): () => void;
 }
 
 declare global {

@@ -12,6 +12,7 @@ import { buildSystemPrompt } from "../dist/test-modules/main/promptBuilder.js";
 import {
   normalizeOpenAIBaseUrl,
   parseOpenAIToolArguments,
+  requiresToolAction,
   runOpenAIChatLoop,
   stripThinkingTags,
   toOpenAITools
@@ -26,6 +27,26 @@ import {
   sanitizeSttTranscript
 } from "../dist/test-modules/shared/sttFilter.js";
 import { encodeFloat32ToWavBuffer } from "../dist/test-modules/main/localStt.js";
+import { parseYouTubeSearchHtml } from "../dist/test-modules/main/youtubeSearch.js";
+import { formatMarkedElementsTable } from "../dist/test-modules/main/winAgent.js";
+import os from "node:os";
+import path from "node:path";
+import fs from "node:fs";
+import { shouldUseSkydiveVision } from "../dist/test-modules/shared/skydiveRouter.js";
+import {
+  findMatchingRoutine,
+  formatMemoriesForPrompt,
+  searchMemories,
+  upsertMemoryFact,
+  upsertRoutine
+} from "../dist/test-modules/main/memoryStore.js";
+import { selectBestCdpTarget } from "../dist/test-modules/main/cdpBrowser.js";
+import {
+  formatLatencyLine,
+  getTelemetrySummary,
+  recordSttLatency,
+  recordTurnMetric
+} from "../dist/test-modules/main/telemetry.js";
 import {
   hasCjkCharacters,
   splitZhAndVi
@@ -257,6 +278,10 @@ test("replyParser separates Chinese spoken text and Vietnamese subtitle cleanly"
   const plain = splitZhAndVi("Đã mở trình duyệt.");
   assert.equal(plain.spokenZh, "Đã mở trình duyệt.");
   assert.equal(plain.viSubtitle, undefined);
+
+  const bareSep = splitZhAndVi("天机已遵命。 ||Thiên Cơ đã tuân lệnh.");
+  assert.equal(bareSep.spokenZh, "天机已遵命。");
+  assert.equal(bareSep.viSubtitle, "Thiên Cơ đã tuân lệnh.");
 });
 
 test("openaiCore normalizes URL, converts tools, runs multi-hop tool calls, and retries without tools on 400", async () => {
@@ -472,4 +497,244 @@ test("encodeFloat32ToWavBuffer emits valid 16kHz mono PCM16 WAV header and clamp
   assert.equal(wav.readInt16LE(44), -32768); // clamped -1.5
   assert.equal(wav.readInt16LE(48), 0);
   assert.equal(wav.readInt16LE(52), 32767); // clamped 1.5
+});
+
+test("parseYouTubeSearchHtml extracts unique Vietnamese video matches and tools include play_youtube & media_control", () => {
+  const sampleHtml = `
+    "videoRenderer":{"videoId":"Llw9Q6akRo4","thumbnail":{},"title":{"runs":[{"text":"L\\u1ea0C TR\\u00d4I \\u0026 S\\u01a0N T\\u00d9NG"}]}}
+    "videoRenderer":{"videoId":"Llw9Q6akRo4","thumbnail":{},"title":{"runs":[{"text":"Duplicate"}]}}
+    "videoRenderer":{"videoId":"xypzmu5mMPY","thumbnail":{},"title":{"runs":[{"text":"Chúng Ta Của Hiện Tại"}]}}
+  `;
+  const parsed = parseYouTubeSearchHtml(sampleHtml, 5);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].videoId, "Llw9Q6akRo4");
+  assert.equal(parsed[0].title, "LẠC TRÔI & SƠN TÙNG");
+  assert.equal(parsed[0].url, "https://www.youtube.com/watch?v=Llw9Q6akRo4");
+  assert.equal(parsed[1].videoId, "xypzmu5mMPY");
+  assert.equal(parsed[1].title, "Chúng Ta Của Hiện Tại");
+
+  const toolNames = new Set(TIANJI_TOOLS.map((t) => t.name));
+  assert.equal(toolNames.has("play_youtube"), true);
+  assert.equal(toolNames.has("media_control"), true);
+});
+
+test("skydiveRouter routes visual/GUI commands cleanly and winAgent formats Set-of-Mark tables", () => {
+  assert.equal(shouldUseSkydiveVision("bấm vào nút Đăng nhập", false, "auto"), true);
+  assert.equal(shouldUseSkydiveVision("trên màn hình đang mở gì", false, "auto"), true);
+  assert.equal(shouldUseSkydiveVision("điền vào ô tìm kiếm", false, "local_vision"), true);
+  assert.equal(shouldUseSkydiveVision("mở bài Lạc Trôi trên YouTube", false, "auto"), false);
+  assert.equal(shouldUseSkydiveVision("mở bài Lạc Trôi trên YouTube", true, "auto"), true);
+  assert.equal(shouldUseSkydiveVision("bấm vào nút Đăng nhập", true, "off"), false);
+
+  const table = formatMarkedElementsTable([
+    { id: 1, name: "Search", type: "Edit", x: 500, y: 120, screenX: 960, screenY: 130, w: 300, h: 36 },
+    { id: 2, name: "Đăng nhập", type: "Button", x: 880, y: 60, screenX: 1690, screenY: 65, w: 100, h: 32 }
+  ]);
+  assert.ok(table.includes('[1] Edit: "Search" @ (500,120)'));
+  assert.ok(table.includes('[2] Button: "Đăng nhập" @ (880,60)'));
+  assert.ok(formatMarkedElementsTable([]).includes("Không tìm thấy"));
+
+  const toolNames = new Set(TIANJI_TOOLS.map((t) => t.name));
+  assert.equal(toolNames.has("click_element"), true);
+  assert.equal(toolNames.has("type_into_element"), true);
+});
+
+test("memoryStore persists facts/routines, cdpBrowser picks best page, telemetry summarizes, and SSE streaming emits spoken chunks before ||VI||", async () => {
+  const tmpFile = path.join(os.tmpdir(), `tianji-mem-test-${Date.now()}.json`);
+  const tmpMetrics = path.join(os.tmpdir(), `tianji-metrics-test-${Date.now()}.jsonl`);
+  try {
+    upsertMemoryFact("nhac_yeu_thich", "nhạc cổ phong tiêu sáo", "preference", tmpFile);
+    const found = searchMemories("co phong", tmpFile);
+    assert.equal(found.length, 1);
+    assert.equal(found[0].key, "nhac_yeu_thich");
+
+    const r = upsertRoutine(
+      {
+        name: "Chế độ code đêm",
+        triggers: ["code đêm"],
+        steps: [{ tool: "open_application", args: { app_name: "vscode" } }],
+        replyZh: "好。",
+        replyVi: "Được."
+      },
+      tmpFile
+    );
+    assert.ok(findMatchingRoutine("Tiểu Cơ vào chế độ code đêm", [r]));
+    assert.ok(formatMemoriesForPrompt(found, [r]).includes("nhac_yeu_thich"));
+    assert.ok(findMatchingRoutine("vào chế độ làm việc"));
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
+
+  // CDP target selection prefers visible http(s) page over devtools/extension
+  const best = selectBestCdpTarget([
+    { id: "1", title: "DevTools", type: "page", url: "devtools://devtools/bundled/inspector.html", webSocketDebuggerUrl: "ws://1" },
+    { id: "2", title: "Ext", type: "background_page", url: "chrome-extension://abc", webSocketDebuggerUrl: "ws://2" },
+    { id: "3", title: "YouTube", type: "page", url: "https://www.youtube.com/", webSocketDebuggerUrl: "ws://3" }
+  ]);
+  assert.equal(best?.id, "3");
+
+  // Telemetry recording & formatting
+  recordSttLatency(620, "gemini-flash-stt");
+  recordTurnMetric({ llmMs: 1180, llmEngine: "qwen2.5:3b", toolCount: 2 }, tmpMetrics);
+  fs.rmSync(tmpMetrics, { force: true });
+  const sum = getTelemetrySummary();
+  assert.ok(sum.turns >= 1);
+  assert.equal(sum.lastSttMs, 620);
+  const line = formatLatencyLine(sum);
+  assert.ok(line.includes("STT 0.6s"));
+  assert.ok(line.includes("AI 1.2s"));
+  assert.ok(line.includes("2 tool"));
+
+  // SSE streaming emits only spoken Chinese sentences (never subtitle after ||VI||)
+  const server = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "text/event-stream");
+    const chunks = [
+      'data: {"choices":[{"delta":{"content":"谨遵主命。"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"已为主人打开。"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":" ||VI|| Tuân lệnh chủ nhân, đã mở."}}]}\n\n',
+      'data: [DONE]\n\n'
+    ];
+    for (const c of chunks) res.write(c);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  try {
+    const emitted = [];
+    const out = await runOpenAIChatLoop({
+      baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+      model: "qwen2.5:3b",
+      systemPrompt: "sys",
+      history: [],
+      userText: "Mở Chrome",
+      tools: [],
+      supportsTools: false,
+      supportsVision: false,
+      fallbackReply: "fb",
+      onSpeechChunk: (s) => emitted.push(s),
+      toolRunner: async () => ({ ok: true })
+    });
+    assert.deepEqual(emitted, ["谨遵主命。", "已为主人打开。"]);
+    assert.equal(out.reply, "谨遵主命。已为主人打开。");
+    assert.equal(out.viSubtitle, "Tuân lệnh chủ nhân, đã mở.");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+
+  // Verify all 8 new memory & CDP tools registered
+  const names = new Set(TIANJI_TOOLS.map((t) => t.name));
+  for (const requiredTool of [
+    "remember_fact",
+    "recall_memory",
+    "save_routine",
+    "run_routine",
+    "browser_navigate",
+    "browser_read_page",
+    "browser_click",
+    "browser_type"
+  ]) {
+    assert.equal(names.has(requiredTool), true, `Missing tool: ${requiredTool}`);
+  }
+});
+
+test("requiresToolAction detects imperatives and openaiCore forces retry when model roleplays without calling tools", async () => {
+  assert.equal(requiresToolAction("Tăng âm lượng lên một chút"), true);
+  assert.equal(requiresToolAction("Mở Notepad giúp tôi"), true);
+  assert.equal(requiresToolAction("Mở Liên Minh Huyền Thoại"), true);
+  assert.equal(requiresToolAction("Next bài tiếp theo trên YouTube"), true);
+  assert.equal(requiresToolAction("Tua nhanh lên 20 giây"), true);
+  assert.equal(requiresToolAction("Bật toàn màn hình"), true);
+  assert.equal(requiresToolAction("Đóng tab hiện tại"), true);
+  assert.equal(requiresToolAction("Xin chào"), false);
+  assert.equal(requiresToolAction("Hôm nay thời tiết thế nào"), false);
+  assert.equal(new Set(TIANJI_TOOLS.map((t) => t.name)).has("browser_tab_action"), true);
+
+  let reqIndex = 0;
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      const body = JSON.parse(raw);
+      reqIndex += 1;
+      res.setHeader("Content-Type", "application/json");
+      if (reqIndex === 1) {
+        // Pretend "done" without tool_calls!
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: "已遵命。 ||VI|| Đã tăng âm lượng."
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
+      if (reqIndex === 2) {
+        assert.equal(body.tool_choice, "required");
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: "tc_vol_1",
+                      type: "function",
+                      function: { name: "set_volume", arguments: '{"action":"up","steps":3}' }
+                    }
+                  ]
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: "已调高音量。 ||VI|| Đã tăng âm lượng giúp chủ nhân."
+              }
+            }
+          ]
+        })
+      );
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  try {
+    const executed = [];
+    const out = await runOpenAIChatLoop({
+      baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+      model: "qwen3.8-27b-instruct",
+      systemPrompt: "sys",
+      history: [],
+      userText: "Tăng âm lượng lên một chút",
+      tools: TIANJI_TOOLS,
+      supportsTools: true,
+      supportsVision: false,
+      fallbackReply: "fb",
+      toolRunner: async (name, args) => {
+        executed.push({ name, args });
+        return { ok: true, data: { action: "up", steps: 3 } };
+      }
+    });
+    assert.deepEqual(out.toolsExecuted, ["set_volume"]);
+    assert.equal(executed.length, 1);
+    const lastAssistant = out.updatedHistory[out.updatedHistory.length - 1];
+    assert.ok(String(lastAssistant.content).includes("[Đã thực thi công cụ: set_volume]"));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

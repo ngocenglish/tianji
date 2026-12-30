@@ -2,6 +2,8 @@ import type {
   AssistantState,
   ConfirmationRequest,
   LlmProvider,
+  SkydiveMode,
+  SttModelPref,
   ThinkingLevel,
   TianjiConfig,
   VoiceStyle
@@ -65,6 +67,7 @@ const btnUnseal = document.getElementById("btn-unseal") as HTMLButtonElement;
 const safetyBanner = document.getElementById("safety-banner") as HTMLDivElement;
 const safetyBannerText = document.getElementById("safety-banner-text") as HTMLSpanElement;
 const noticeBanner = document.getElementById("notice-banner") as HTMLDivElement;
+const telemetryStrip = document.getElementById("telemetry-strip") as HTMLDivElement;
 const transcriptFeed = document.getElementById("transcript-feed") as HTMLDivElement;
 const textInputForm = document.getElementById("text-input-form") as HTMLFormElement;
 const textCommandInput = document.getElementById("text-command-input") as HTMLInputElement;
@@ -91,6 +94,10 @@ const btnTestOpenai = document.getElementById("btn-test-openai") as HTMLButtonEl
 const apiKeyStatus = document.getElementById("api-key-status") as HTMLDivElement;
 const inputApiKey = document.getElementById("input-api-key") as HTMLInputElement;
 const btnClearKey = document.getElementById("btn-clear-key") as HTMLButtonElement;
+const selectSkydiveMode = document.getElementById("select-skydive-mode") as HTMLSelectElement;
+const selectSttModel = document.getElementById("select-stt-model") as HTMLSelectElement;
+const memoryCdpStatus = document.getElementById("memory-cdp-status") as HTMLDivElement;
+const btnLaunchCdp = document.getElementById("btn-launch-cdp") as HTMLButtonElement;
 const selectVoiceStyle = document.getElementById("select-voice-style") as HTMLSelectElement;
 const selectVoicePreset = document.getElementById("select-voice-preset") as HTMLSelectElement;
 const btnPreviewVoice = document.getElementById("btn-preview-voice") as HTMLButtonElement;
@@ -123,6 +130,9 @@ let currentConfig: TianjiConfig = {
   localModel: "qwen2.5:3b",
   localSupportsTools: true,
   localSupportsVision: false,
+  skydiveMode: "auto",
+  localVisionModel: "qwen2.5vl:3b",
+  sttModel: "fast_small",
   hasApiKey: false,
   maskedApiKey: "",
   openaiBaseUrl: "http://localhost:11434/v1",
@@ -150,6 +160,7 @@ let openaiVoiceActive = false;
 let openaiMuted = false;
 let openaiVisionOn = false;
 let openaiBusy = false;
+let streamedChunkCount = 0;
 let currentState: AssistantState = "dormant";
 let wakeStatus: WakeListenerStatus = "off";
 let wakeProgress = 0;
@@ -169,19 +180,23 @@ const ttsPlayer = new XiaoxiaoTtsPlayer({
   onAmplitude: (level) => astrolabe.setAmplitude(level),
   onSpeakingChange: (speaking) => {
     if (speaking) {
-      if (openaiVoiceActive) {
-        wakeListener.pause();
+      if (openaiVoiceActive && !openaiMuted) {
+        wakeListener.setBargeInWatch(true);
+        void wakeListener.resume(currentConfig.wakePhrases);
       }
       if (!isKilledState) setAssistantState("speaking");
     } else if (openaiVoiceActive && !isKilledState) {
+      wakeListener.setBargeInWatch(false);
       setAssistantState("listening");
       if (!openaiMuted && !openaiBusy) {
         wakeListener.setMode("command");
         void wakeListener.resume(currentConfig.wakePhrases);
       }
     } else if (currentState === "speaking" && !liveClient.isConnected()) {
+      wakeListener.setBargeInWatch(false);
       setAssistantState(isKilledState ? "killed" : "dormant");
     } else if (currentState === "speaking" && liveClient.isConnected()) {
+      wakeListener.setBargeInWatch(false);
       setAssistantState("listening");
     }
   },
@@ -192,7 +207,46 @@ const ttsPlayer = new XiaoxiaoTtsPlayer({
 
 function showDrawer(): void {
   scrollStage.classList.remove("hidden");
+  void refreshMemoryCdpOverview();
   updateIgnoreMouse();
+}
+
+async function refreshMemoryCdpOverview(): Promise<void> {
+  try {
+    const info = await window.tianji.getMemoryOverview();
+    const cdpTxt = info.cdpConnected
+      ? `Chrome Skydive: Đã kết nối`
+      : `Chrome Skydive: Chưa mở`;
+    memoryCdpStatus.textContent = `Trí nhớ: ${info.factCount} mục · Thói quen: ${info.routineNames.length} · ${cdpTxt}`;
+  } catch {
+    memoryCdpStatus.textContent = "Chưa đọc được trạng thái trí nhớ / CDP.";
+  }
+}
+
+function updateTelemetryStrip(summary: {
+  turns: number;
+  lastSttMs?: number;
+  lastLlmMs?: number;
+  lastTotalMs?: number;
+  lastToolCount?: number;
+}): void {
+  const parts: string[] = [];
+  if (typeof summary.lastSttMs === "number") {
+    parts.push(`STT ${(summary.lastSttMs / 1000).toFixed(1)}s`);
+  }
+  if (typeof summary.lastLlmMs === "number") {
+    parts.push(`AI ${(summary.lastLlmMs / 1000).toFixed(1)}s`);
+  }
+  if (typeof summary.lastTotalMs === "number") {
+    parts.push(`Tổng ${(summary.lastTotalMs / 1000).toFixed(1)}s`);
+  }
+  if (typeof summary.lastToolCount === "number" && summary.lastToolCount > 0) {
+    parts.push(`${summary.lastToolCount} tool`);
+  }
+  if (parts.length > 0) {
+    telemetryStrip.textContent = parts.join(" · ");
+    telemetryStrip.classList.remove("hidden");
+  }
 }
 
 function hideDrawer(): void {
@@ -419,12 +473,13 @@ async function runProviderTextTurn(value: string): Promise<void> {
   }
 
   openaiBusy = true;
+  streamedChunkCount = 0;
   if (openaiVoiceActive) wakeListener.pause();
   setAssistantState("acting");
   try {
     const res = await window.tianji.sendTextCommandFallback(
       value,
-      openaiVisionOn && activeProviderSupportsVision()
+      openaiVisionOn && (activeProviderSupportsVision() || currentConfig.skydiveMode !== "off")
     );
     const capId = `model-fb-${Date.now()}`;
     appendOrUpdateTranscript(
@@ -434,10 +489,14 @@ async function runProviderTextTurn(value: string): Promise<void> {
         text: res.reply,
         final: true
       },
-      res.viSubtitle
+      res.viSubtitle,
+      res.toolsExecuted
     );
     resetAutoSleepTimer();
-    speakAssistantText(res.reply);
+    if (streamedChunkCount === 0) {
+      speakAssistantText(res.reply);
+    }
+    void refreshMemoryCdpOverview();
   } catch (err) {
     showNotice(err instanceof Error ? err.message : "Không xử lý được lệnh.");
     if (openaiVoiceActive) {
@@ -543,7 +602,8 @@ function attachViSubtitleIfNeeded(captionId: string, text: string): void {
 
 function appendOrUpdateTranscript(
   entry: TranscriptEntry,
-  viSubtitle?: string
+  viSubtitle?: string,
+  toolsExecuted?: string[]
 ): void {
   const empty = transcriptFeed.querySelector(".transcript-empty");
   if (empty) empty.remove();
@@ -575,6 +635,17 @@ function appendOrUpdateTranscript(
 
   if (entry.source === "model") {
     lastLiveModelCaptionId = entry.id;
+  }
+
+  if (toolsExecuted && toolsExecuted.length > 0) {
+    let tag = el.querySelector(".caption-tools-tag") as HTMLDivElement | null;
+    if (!tag) {
+      tag = document.createElement("div");
+      tag.className = "caption-tools-tag";
+      el.appendChild(tag);
+    }
+    const uniq = Array.from(new Set(toolsExecuted));
+    tag.textContent = `✓ Đã thực thi: ${uniq.join(", ")}`;
   }
 
   if (viSubtitle) {
@@ -643,6 +714,15 @@ const wakeListener = new WakeWordListener({
     }
     resetAutoSleepTimer();
     void runProviderTextTurn(transcript);
+  },
+  onBargeIn: () => {
+    if (isKilledState) return;
+    ttsPlayer.stop();
+    if (openaiVoiceActive && !openaiMuted && !openaiBusy) {
+      setAssistantState("listening");
+      wakeListener.setMode("command");
+      void wakeListener.resume(currentConfig.wakePhrases);
+    }
   },
   onWakeDetected: ({ phrase, transcript }) => {
     if (isKilledState || isAnySessionActive()) return;
@@ -719,6 +799,8 @@ function applyConfigToUi(cfg: TianjiConfig): void {
   apiKeyStatus.textContent = cfg.hasApiKey
     ? `Đã nạp Linh Thạch: ${cfg.maskedApiKey}`
     : "Chưa nạp khóa (vào mục Linh Thạch để nhập Gemini API Key)";
+  selectSkydiveMode.value = cfg.skydiveMode;
+  selectSttModel.value = cfg.sttModel;
   selectVoiceStyle.value = cfg.voiceStyle;
   const matchingOption = Array.from(selectVoicePreset.options).find(
     (opt) => opt.value === cfg.voice
@@ -1060,8 +1142,8 @@ btnMute.addEventListener("click", () => {
 
 btnVision.addEventListener("click", () => {
   if (openaiVoiceActive) {
-    if (!activeProviderSupportsVision()) {
-      showNotice("Hãy bật 'Model hỗ trợ nhìn ảnh màn hình' trong tab Linh Thạch trước khi mở Thiên Nhãn.");
+    if (!activeProviderSupportsVision() && currentConfig.skydiveMode === "off") {
+      showNotice("Hãy bật Chế độ Skydive (hoặc 'Model hỗ trợ nhìn ảnh màn hình') trong tab Linh Thạch trước khi mở Thiên Nhãn.");
       return;
     }
     openaiVisionOn = !openaiVisionOn;
@@ -1109,6 +1191,21 @@ selectLlmProvider.addEventListener("change", () => {
 
 btnRefreshLocalModels.addEventListener("click", () => {
   void refreshLocalOllamaUi();
+});
+
+btnLaunchCdp.addEventListener("click", async () => {
+  btnLaunchCdp.disabled = true;
+  btnLaunchCdp.textContent = "Đang mở Chrome...";
+  try {
+    const res = await window.tianji.launchDebugBrowser();
+    showNotice(res.message);
+    void refreshMemoryCdpOverview();
+  } catch (err) {
+    showNotice(err instanceof Error ? err.message : "Không mở được Chrome Skydive.");
+  } finally {
+    btnLaunchCdp.disabled = false;
+    btnLaunchCdp.textContent = "Mở Chrome chế độ Skydive (CDP)";
+  }
 });
 
 btnTestLocalOllama.addEventListener("click", async () => {
@@ -1193,6 +1290,8 @@ btnSaveSettings.addEventListener("click", async () => {
     localModel: selectLocalModel.value || "qwen2.5:3b",
     localSupportsTools: toggleLocalTools.checked,
     localSupportsVision: toggleLocalVision.checked,
+    skydiveMode: selectSkydiveMode.value as SkydiveMode,
+    sttModel: selectSttModel.value as SttModelPref,
     apiKey: inputApiKey.value.trim() || undefined,
     openaiBaseUrl: inputOpenaiUrl.value.trim(),
     openaiModel: inputOpenaiModel.value.trim() || "qwen2.5:7b",
@@ -1310,6 +1409,22 @@ window.tianji.onConfigUpdated((cfg) => {
       ? `Đã chuyển sang OpenAI-Compatible (${cfg.openaiModel})`
       : "Đã chuyển sang Gemini API"
   );
+});
+
+window.tianji.onAgentProgress((status) => {
+  if (status && currentState === "acting") {
+    sessionSubtitle.textContent = status;
+  }
+});
+
+window.tianji.onSpeechChunk((sentence) => {
+  if (!sentence || isKilledState) return;
+  streamedChunkCount += 1;
+  speakAssistantText(sentence);
+});
+
+window.tianji.onTelemetryUpdated((summary) => {
+  updateTelemetryStrip(summary);
 });
 
 // Bootstrap

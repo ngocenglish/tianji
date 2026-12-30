@@ -8,6 +8,7 @@ export interface PowerShellResult {
 
 export function encodePowerShellCommand(script: string): string {
   const utf8Header =
+    "$ProgressPreference = 'SilentlyContinue';\n" +
     "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;\n" +
     "$OutputEncoding = [System.Text.Encoding]::UTF8;\n";
   const fullScript = utf8Header + script;

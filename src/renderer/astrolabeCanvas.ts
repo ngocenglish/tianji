@@ -260,7 +260,7 @@ export class AstrolabeCanvas {
 
     // Glyph 天机 in warm rice-paper ivory
     ctx.fillStyle = "#f7f2e8";
-    ctx.font = "bold 17px 'Palatino Linotype', Georgia, serif";
+    ctx.font = "400 20px 'Ma Shan Zheng', 'Noto Serif SC', 'SimSun', serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText("天机", 0, 1);

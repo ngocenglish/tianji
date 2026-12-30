@@ -3,6 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type {
   LlmProvider,
+  SkydiveMode,
+  SttModelPref,
   ThinkingLevel,
   TianjiConfig,
   TianjiConfigUpdate,
@@ -20,6 +22,9 @@ interface StoredConfig {
   localModel: string;
   localSupportsTools: boolean;
   localSupportsVision: boolean;
+  skydiveMode: SkydiveMode;
+  localVisionModel: string;
+  sttModel: SttModelPref;
   apiKey?: string;
   openaiBaseUrl: string;
   openaiApiKey?: string;
@@ -47,6 +52,9 @@ const DEFAULT_CONFIG: StoredConfig = {
   localModel: DEFAULT_LOCAL_MODEL,
   localSupportsTools: true,
   localSupportsVision: false,
+  skydiveMode: "auto",
+  localVisionModel: "qwen2.5vl:3b",
+  sttModel: "fast_small",
   openaiBaseUrl: "http://localhost:11434/v1",
   openaiModel: "qwen2.5:7b",
   openaiSupportsTools: true,
@@ -72,6 +80,30 @@ function sanitizeLlmProvider(input: unknown): LlmProvider {
     return input;
   }
   return "gemini";
+}
+
+function sanitizeSkydiveMode(input: unknown): SkydiveMode {
+  if (
+    input === "auto" ||
+    input === "gemini_vision" ||
+    input === "local_vision" ||
+    input === "off"
+  ) {
+    return input;
+  }
+  return "auto";
+}
+
+function sanitizeSttModel(input: unknown): SttModelPref {
+  if (
+    input === "fast_small" ||
+    input === "accurate_turbo" ||
+    input === "phowhisper" ||
+    input === "gemini_flash"
+  ) {
+    return input;
+  }
+  return "fast_small";
 }
 
 export const VERIFIED_FEMALE_VOICES = new Set([
@@ -156,6 +188,12 @@ function readStoredConfig(): StoredConfig {
         typeof parsed.localSupportsVision === "boolean"
           ? parsed.localSupportsVision
           : DEFAULT_CONFIG.localSupportsVision,
+      skydiveMode: sanitizeSkydiveMode(parsed.skydiveMode),
+      localVisionModel:
+        typeof parsed.localVisionModel === "string" && parsed.localVisionModel.trim()
+          ? parsed.localVisionModel.trim()
+          : DEFAULT_CONFIG.localVisionModel,
+      sttModel: sanitizeSttModel(parsed.sttModel),
       apiKey: typeof parsed.apiKey === "string" && parsed.apiKey.trim() ? parsed.apiKey.trim() : undefined,
       openaiBaseUrl: normalizeOpenAIBaseUrl(
         typeof parsed.openaiBaseUrl === "string"
@@ -283,6 +321,9 @@ export function getPublicConfig(): TianjiConfig {
     localModel: stored.localModel,
     localSupportsTools: stored.localSupportsTools,
     localSupportsVision: stored.localSupportsVision,
+    skydiveMode: stored.skydiveMode,
+    localVisionModel: stored.localVisionModel,
+    sttModel: stored.sttModel,
     hasApiKey: Boolean(effectiveKey),
     maskedApiKey: maskApiKey(effectiveKey),
     openaiBaseUrl: stored.openaiBaseUrl,
@@ -323,6 +364,15 @@ export function updateConfig(update: TianjiConfigUpdate): TianjiConfig {
   }
   if (typeof update.localSupportsVision === "boolean") {
     next.localSupportsVision = update.localSupportsVision;
+  }
+  if (update.skydiveMode !== undefined) {
+    next.skydiveMode = sanitizeSkydiveMode(update.skydiveMode);
+  }
+  if (typeof update.localVisionModel === "string" && update.localVisionModel.trim()) {
+    next.localVisionModel = update.localVisionModel.trim();
+  }
+  if (update.sttModel !== undefined) {
+    next.sttModel = sanitizeSttModel(update.sttModel);
   }
   if (update.clearApiKey) {
     delete next.apiKey;

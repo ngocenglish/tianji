@@ -14,7 +14,7 @@
     "start": "npm.cmd run build && node scripts/launch.cjs",
     "release:dir": "npm.cmd run icon && npm.cmd run build && npx.cmd electron-builder --win --dir",
     "release": "npm.cmd run icon && npm.cmd run build && npx.cmd electron-builder --win nsis",
-    "test:build": "esbuild src/main/powershell.ts src/main/safetyCore.ts src/main/toolDefs.ts src/main/promptBuilder.ts src/main/openaiCore.ts src/main/localOllama.ts src/main/localStt.ts src/shared/wakeMatcher.ts src/shared/replyParser.ts src/shared/sttFilter.ts --bundle --platform=node --format=esm --outdir=dist/test-modules && esbuild src/main/edgeTts.ts --bundle --platform=node --format=cjs --outfile=dist/test-modules/main/edgeTts.cjs",
+    "test:build": "esbuild src/main/powershell.ts src/main/safetyCore.ts src/main/toolDefs.ts src/main/promptBuilder.ts src/main/openaiCore.ts src/main/localOllama.ts src/main/localStt.ts src/main/youtubeSearch.ts src/main/winAgent.ts src/main/memoryStore.ts src/main/cdpBrowser.ts src/main/telemetry.ts src/shared/wakeMatcher.ts src/shared/replyParser.ts src/shared/sttFilter.ts src/shared/skydiveRouter.ts --bundle --platform=node --format=esm --outdir=dist/test-modules && esbuild src/main/edgeTts.ts --bundle --platform=node --format=cjs --outfile=dist/test-modules/main/edgeTts.cjs",
     "test": "npm.cmd run test:build && node --test tests/core.test.mjs"
   },
   "build": {

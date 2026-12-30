@@ -3,18 +3,50 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { sanitizeSttTranscript, type SttMode } from "../shared/sttFilter";
-import type { LocalSttResult, LocalSttStatus } from "../shared/types";
+import type { LocalSttResult, LocalSttStatus, SttModelPref } from "../shared/types";
 
 export const LOCAL_STT_PORT = 18178;
 const LOCAL_STT_HOST = "127.0.0.1";
 const LOCAL_STT_ORIGIN = `http://${LOCAL_STT_HOST}:${LOCAL_STT_PORT}`;
-const MODEL_CANDIDATES = [
-  "ggml-PhoWhisper-small.bin",
-  "ggml-PhoWhisper-base.bin"
-];
+
+const MODEL_PRIORITY: Record<SttModelPref, string[]> = {
+  fast_small: [
+    "ggml-small-q5_1.bin",
+    "ggml-PhoWhisper-small.bin",
+    "ggml-large-v3-turbo-q5_0.bin"
+  ],
+  accurate_turbo: [
+    "ggml-large-v3-turbo-q5_0.bin",
+    "ggml-small-q5_1.bin",
+    "ggml-PhoWhisper-small.bin"
+  ],
+  phowhisper: [
+    "ggml-PhoWhisper-small.bin",
+    "ggml-small-q5_1.bin",
+    "ggml-large-v3-turbo-q5_0.bin"
+  ],
+  gemini_flash: [
+    "ggml-small-q5_1.bin",
+    "ggml-PhoWhisper-small.bin",
+    "ggml-large-v3-turbo-q5_0.bin"
+  ]
+};
+
+function getEngineName(modelName: string): string {
+  const lower = modelName.toLowerCase();
+  if (lower.includes("turbo")) return "whisper-large-v3-turbo";
+  if (lower.includes("phowhisper")) return "phowhisper-native";
+  return "whisper-small-fast";
+}
 
 let serverProc: ChildProcess | null = null;
 let startPromise: Promise<boolean> | null = null;
+let activeModelPref: SttModelPref = "fast_small";
+let runningModelName: string | null = null;
+
+export function setPreferredSttModel(pref: SttModelPref): void {
+  activeModelPref = pref;
+}
 
 export function getSttDirectory(): string {
   const appData =
@@ -22,12 +54,15 @@ export function getSttDirectory(): string {
   return path.join(appData, "TianJi", "stt");
 }
 
-function findSttAssets(): { exePath: string; modelPath: string; modelName: string } | null {
+function findSttAssets(
+  pref: SttModelPref = activeModelPref
+): { exePath: string; modelPath: string; modelName: string } | null {
   const dir = getSttDirectory();
   const exePath = path.join(dir, "whisper-server.exe");
   if (!fs.existsSync(exePath)) return null;
 
-  for (const modelName of MODEL_CANDIDATES) {
+  const list = MODEL_PRIORITY[pref] ?? MODEL_PRIORITY.fast_small;
+  for (const modelName of list) {
     const modelPath = path.join(dir, modelName);
     if (fs.existsSync(modelPath)) {
       return { exePath, modelPath, modelName };
@@ -102,7 +137,7 @@ export async function ensureLocalSttRunning(): Promise<boolean> {
     const assets = findSttAssets();
     if (!assets) return false;
 
-    const cpuThreads = Math.max(2, Math.min(6, Math.floor(os.cpus().length / 2)));
+    const cpuThreads = Math.max(4, Math.min(8, os.cpus().length - 2));
     const args = [
       "--host",
       LOCAL_STT_HOST,
@@ -114,6 +149,10 @@ export async function ensureLocalSttRunning(): Promise<boolean> {
       "vi",
       "-t",
       String(cpuThreads),
+      "-bs",
+      "1",
+      "-bo",
+      "1",
       "--no-timestamps",
       "--suppress-nst"
     ];
@@ -125,17 +164,21 @@ export async function ensureLocalSttRunning(): Promise<boolean> {
         windowsHide: true
       });
       serverProc = child;
+      runningModelName = assets.modelName;
       child.on("exit", () => {
         if (serverProc === child) {
           serverProc = null;
+          runningModelName = null;
         }
       });
       child.on("error", () => {
         if (serverProc === child) {
           serverProc = null;
+          runningModelName = null;
         }
       });
     } catch {
+      runningModelName = null;
       return false;
     }
 
@@ -167,6 +210,19 @@ export function stopLocalSttServer(): void {
     }
     serverProc = null;
   }
+  runningModelName = null;
+}
+
+export async function restartLocalSttIfNeeded(preferred: SttModelPref): Promise<boolean> {
+  activeModelPref = preferred;
+  const assets = findSttAssets(preferred);
+  if (!assets) return false;
+  if (serverProc && runningModelName === assets.modelName && (await pingLocalSttServer(1000))) {
+    return true;
+  }
+  stopLocalSttServer();
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  return ensureLocalSttRunning();
 }
 
 export async function getLocalSttStatus(): Promise<LocalSttStatus> {
@@ -181,14 +237,15 @@ export async function getLocalSttStatus(): Promise<LocalSttStatus> {
   }
 
   const running = await pingLocalSttServer(1200);
+  const engine = getEngineName(assets.modelName);
   return {
     available: true,
     running,
-    engine: "phowhisper-native",
+    engine,
     modelName: assets.modelName,
     message: running
-      ? `PhoWhisper native đang chạy (${assets.modelName}).`
-      : `PhoWhisper native sẵn sàng (${assets.modelName}).`
+      ? `STT native đang chạy (${assets.modelName}).`
+      : `STT native sẵn sàng (${assets.modelName}).`
   };
 }
 
@@ -197,9 +254,11 @@ export async function transcribeWithLocalStt(
   mode: SttMode,
   wakePhrases: string[]
 ): Promise<LocalSttResult> {
+  const assets = findSttAssets();
+  const engine = assets ? getEngineName(assets.modelName) : "phowhisper-native";
   const running = await ensureLocalSttRunning();
   if (!running) {
-    return { text: "", engine: "phowhisper-native" };
+    return { text: "", engine };
   }
 
   const wavBuf = encodeFloat32ToWavBuffer(samples, 16_000);
@@ -210,14 +269,18 @@ export async function transcribeWithLocalStt(
   form.append("response_format", "json");
   form.append("language", "vi");
 
-  if (mode === "wake" && wakePhrases.length > 0) {
-    form.append("prompt", `Khẩu lệnh tiếng Việt: ${wakePhrases.join(", ")}.`);
+  const vocabBase = wakePhrases.length > 0 ? wakePhrases.join(", ") : "Tiểu Cơ, Tiểu Linh";
+  if (mode === "wake") {
+    form.append("prompt", vocabBase);
   } else {
-    form.append("prompt", "Câu lệnh điều khiển máy tính bằng tiếng Việt tự nhiên.");
+    form.append(
+      "prompt",
+      `${vocabBase}, YouTube, Chrome, Spotify, Zalo, Facebook, Google, mở bài hát, phát nhạc, tăng âm lượng, giảm âm lượng`
+    );
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
+  const timer = setTimeout(() => controller.abort(), 20_000);
   try {
     const res = await fetch(`${LOCAL_STT_ORIGIN}/inference`, {
       method: "POST",
@@ -225,13 +288,13 @@ export async function transcribeWithLocalStt(
       signal: controller.signal
     });
     if (!res.ok) {
-      return { text: "", engine: "phowhisper-native" };
+      return { text: "", engine };
     }
     const json = (await res.json()) as { text?: string };
     const cleaned = sanitizeSttTranscript(json.text ?? "", mode);
-    return { text: cleaned, engine: "phowhisper-native" };
+    return { text: cleaned, engine };
   } catch {
-    return { text: "", engine: "phowhisper-native" };
+    return { text: "", engine };
   } finally {
     clearTimeout(timer);
   }

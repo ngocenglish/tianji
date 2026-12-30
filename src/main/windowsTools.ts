@@ -10,6 +10,18 @@ import type {
   ToolExecutionResult
 } from "../shared/types";
 import { appendAuditLog, getPublicConfig } from "./config";
+import {
+  cdpClickElement,
+  cdpNavigate,
+  cdpReadPage,
+  cdpTypeElement
+} from "./cdpBrowser";
+import {
+  loadMemoryStore,
+  searchMemories,
+  upsertMemoryFact,
+  upsertRoutine
+} from "./memoryStore";
 import { psQuote, runPowerShell } from "./powershell";
 import {
   assertActive,
@@ -19,6 +31,19 @@ import {
   recordProgrammaticCursor
 } from "./safety";
 import { captureCompressedScreenFrame } from "./screenCapture";
+import {
+  captureSetOfMark,
+  formatMarkedElementsTable,
+  winAgentKeys,
+  winAgentMedia,
+  winAgentMouse,
+  winAgentVolume,
+  type MarkedUiElement
+} from "./winAgent";
+import { searchYouTubeVideos } from "./youtubeSearch";
+
+let lastMarkedElements = new Map<number, MarkedUiElement>();
+let lastPhysicalScreen = { width: 1920, height: 1080 };
 
 export interface ToolRuntimeHooks {
   emitHighlight: (payload: HighlightPayload) => void;
@@ -54,7 +79,24 @@ const APP_MAP: Record<string, string> = {
   word: "winword",
   excel: "excel",
   powerpoint: "powerpnt",
-  spotify: "spotify"
+  spotify: "spotify",
+  zalo: "Zalo",
+  discord: "Discord",
+  steam: "Steam",
+  telegram: "Telegram",
+  "league of legends": "League of Legends",
+  "liên minh": "League of Legends",
+  "liên minh huyền thoại": "League of Legends",
+  lmht: "League of Legends",
+  lol: "League of Legends",
+  valorant: "VALORANT",
+  riot: "Riot Client",
+  obs: "OBS Studio",
+  photoshop: "Photoshop",
+  capcut: "CapCut",
+  unikey: "UniKey",
+  teams: "Microsoft Teams",
+  zoom: "Zoom"
 };
 
 const KEY_VK_MAP: Record<string, number> = {
@@ -222,6 +264,63 @@ $result | ConvertTo-Json -Compress -Depth 3
   };
 }
 
+async function tryLaunchShortcutOrStartApp(queries: string[]): Promise<{
+  ok: boolean;
+  matched?: string;
+  via?: string;
+}> {
+  const unique = Array.from(
+    new Set(queries.map((q) => q.trim().toLowerCase()).filter((q) => q.length >= 2))
+  );
+  if (unique.length === 0) return { ok: false };
+
+  const psQueries = unique.map((q) => psQuote(q)).join(", ");
+  const script = `
+$ErrorActionPreference = 'SilentlyContinue'
+$queries = @(${psQueries})
+$roots = @(
+  (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs'),
+  'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs',
+  (Join-Path $env:USERPROFILE 'Desktop'),
+  'C:\\Users\\Public\\Desktop'
+)
+foreach ($r in $roots) {
+  if (-not (Test-Path $r)) { continue }
+  $files = Get-ChildItem -Path $r -Recurse -Include '*.lnk','*.url' -ErrorAction SilentlyContinue
+  foreach ($q in $queries) {
+    $hit = $files | Where-Object { $_.BaseName.ToLowerInvariant().Contains($q) } | Select-Object -First 1
+    if ($hit) {
+      Start-Process -FilePath $hit.FullName
+      Write-Output ("LNK:" + $hit.BaseName)
+      exit 0
+    }
+  }
+}
+$apps = Get-StartApps -ErrorAction SilentlyContinue
+if ($apps) {
+  foreach ($q in $queries) {
+    $hit = $apps | Where-Object { $_.Name.ToLowerInvariant().Contains($q) } | Select-Object -First 1
+    if ($hit) {
+      Start-Process -FilePath 'explorer.exe' -ArgumentList ('shell:AppsFolder\\' + $hit.AppID)
+      Write-Output ("APPID:" + $hit.Name)
+      exit 0
+    }
+  }
+}
+exit 1
+`;
+  const res = await runPowerShell(script, 8000);
+  const out = res.stdout.trim();
+  if (res.exitCode === 0 && (out.startsWith("LNK:") || out.startsWith("APPID:"))) {
+    return {
+      ok: true,
+      via: out.startsWith("LNK:") ? "shortcut" : "startapp",
+      matched: out.replace(/^(LNK|APPID):/, "")
+    };
+  }
+  return { ok: false };
+}
+
 async function openApplication(appName: string): Promise<ToolExecutionResult> {
   const cleaned = appName.trim();
   if (!cleaned) {
@@ -229,31 +328,170 @@ async function openApplication(appName: string): Promise<ToolExecutionResult> {
   }
   const key = cleaned.toLowerCase();
   const mapped = APP_MAP[key];
-  let target = mapped;
-  if (!target) {
-    if (/^[a-zA-Z0-9._-]+(\.exe)?$/.test(cleaned)) {
-      target = cleaned;
-    } else {
-      return {
-        ok: false,
-        error: `Không nhận diện được ứng dụng "${cleaned}". Hãy thử chrome, edge, notepad, calc, explorer, vscode, powershell, cmd, settings, paint, taskmgr, word, excel, spotify.`
-      };
-    }
-  }
+  const target = mapped ?? cleaned;
 
   if (target.endsWith(":")) {
     await shell.openExternal(target);
     return { ok: true, data: { opened: target } };
   }
 
-  const res = await runPowerShell(`Start-Process -FilePath ${psQuote(target)}`, 6000);
-  if (res.exitCode !== 0) {
+  // Try direct Start-Process only for simple executable names
+  if (/^[a-zA-Z0-9._-]+(\.exe)?$/.test(target)) {
+    const res = await runPowerShell(`Start-Process -FilePath ${psQuote(target)}`, 6000);
+    if (res.exitCode === 0) {
+      return { ok: true, data: { opened: target } };
+    }
+  }
+
+  // Dynamic fallback: search Start Menu / Desktop shortcuts and Get-StartApps
+  const launchQueries = mapped && mapped !== cleaned ? [mapped, cleaned] : [cleaned];
+  const fallback = await tryLaunchShortcutOrStartApp(launchQueries);
+  if (fallback.ok) {
     return {
-      ok: false,
-      error: res.stderr.trim() || `Không thể mở ứng dụng "${cleaned}".`
+      ok: true,
+      data: {
+        opened: cleaned,
+        matched: fallback.matched,
+        via: fallback.via
+      }
     };
   }
-  return { ok: true, data: { opened: target } };
+
+  return {
+    ok: false,
+    error: `Không tìm thấy ứng dụng "${cleaned}" đã cài trên máy (đã kiểm tra EXE, Start Menu, Desktop và StartApps).`
+  };
+}
+
+async function playYouTube(
+  query: string,
+  index = 1
+): Promise<ToolExecutionResult> {
+  const cleaned = query.trim();
+  if (!cleaned) {
+    return { ok: false, error: "Thiếu tên bài hát hoặc video cần mở trên YouTube." };
+  }
+
+  const matches = await searchYouTubeVideos(cleaned, 5);
+  if (matches.length > 0) {
+    const safeIdx = Math.max(0, Math.min(matches.length - 1, Math.round(index || 1) - 1));
+    const picked = matches[safeIdx];
+    await shell.openExternal(picked.url);
+    return {
+      ok: true,
+      data: {
+        played: true,
+        title: picked.title,
+        url: picked.url,
+        results: matches.map((m) => m.title)
+      }
+    };
+  }
+
+  const fallbackUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(cleaned)}`;
+  await shell.openExternal(fallbackUrl);
+  return {
+    ok: true,
+    data: {
+      played: false,
+      opened: fallbackUrl,
+      note: "Không lấy được danh sách video trực tiếp, đã mở trang tìm kiếm YouTube."
+    }
+  };
+}
+
+async function mediaControl(action: string, steps = 1): Promise<ToolExecutionResult> {
+  const safeSteps = Math.max(1, Math.min(6, Math.round(steps || 1)));
+  const globalVkMap: Record<string, number> = {
+    play_pause: 0xb3,
+    next_track: 0xb0,
+    prev_track: 0xb1,
+    stop: 0xb2
+  };
+
+  // Global play/pause and stop work reliably even when YouTube is unfocused
+  if (action === "play_pause" || action === "stop") {
+    await winAgentMedia(globalVkMap[action]);
+    return { ok: true, data: { action, via: "global_media_key" } };
+  }
+
+  // Try focusing YouTube window so YouTube's built-in shortcuts work in the SAME tab
+  const ytFocused = await manageWindow("YouTube", "focus");
+  if (ytFocused.ok) {
+    await sleep(140);
+    if (action === "next_track") {
+      await winAgentKeys([0x10, 0x4e]); // Shift+N (YouTube Next Video)
+      return { ok: true, data: { action, via: "youtube_shift_n", window: ytFocused.data } };
+    }
+    if (action === "prev_track") {
+      await winAgentKeys([0x12, 0x25]); // Alt+Left (Previous YouTube Video)
+      return { ok: true, data: { action, via: "youtube_alt_left", window: ytFocused.data } };
+    }
+    if (action === "seek_forward") {
+      for (let i = 0; i < safeSteps; i++) {
+        await winAgentKeys([0x4c]); // L (+10s)
+        if (i + 1 < safeSteps) await sleep(60);
+      }
+      return { ok: true, data: { action, seconds: safeSteps * 10, via: "youtube_l" } };
+    }
+    if (action === "seek_backward") {
+      for (let i = 0; i < safeSteps; i++) {
+        await winAgentKeys([0x4a]); // J (-10s)
+        if (i + 1 < safeSteps) await sleep(60);
+      }
+      return { ok: true, data: { action, seconds: safeSteps * 10, via: "youtube_j" } };
+    }
+    if (action === "fullscreen") {
+      await winAgentKeys([0x46]); // F
+      return { ok: true, data: { action, via: "youtube_f" } };
+    }
+    if (action === "mute_video") {
+      await winAgentKeys([0x4d]); // M
+      return { ok: true, data: { action, via: "youtube_m" } };
+    }
+  }
+
+  // Fallback to Windows global media keys for Spotify / local players
+  const vk = globalVkMap[action];
+  if (vk) {
+    await winAgentMedia(vk);
+    return { ok: true, data: { action, via: "global_media_key" } };
+  }
+
+  return {
+    ok: false,
+    error: `Không tìm thấy cửa sổ YouTube để thực hiện "${action}". Hãy mở video YouTube trước.`
+  };
+}
+
+async function browserTabAction(action: string): Promise<ToolExecutionResult> {
+  const keyMap: Record<string, number[]> = {
+    new_tab: [0x11, 0x54], // Ctrl+T
+    close_tab: [0x11, 0x57], // Ctrl+W
+    next_tab: [0x11, 0x09], // Ctrl+Tab
+    prev_tab: [0x11, 0x10, 0x09], // Ctrl+Shift+Tab
+    reopen_tab: [0x11, 0x10, 0x54], // Ctrl+Shift+T
+    refresh: [0x74], // F5
+    back: [0x12, 0x25], // Alt+Left
+    forward: [0x12, 0x27], // Alt+Right
+    scroll_down: [0x22], // PageDown
+    scroll_up: [0x21] // PageUp
+  };
+  const vks = keyMap[action];
+  if (!vks) {
+    return { ok: false, error: `Hành động trình duyệt không hợp lệ: ${action}` };
+  }
+
+  let focused = await manageWindow("YouTube", "focus");
+  if (!focused.ok) focused = await manageWindow("Chrome", "focus");
+  if (!focused.ok) focused = await manageWindow("Edge", "focus");
+  if (!focused.ok) {
+    return { ok: false, error: "Không tìm thấy cửa sổ trình duyệt Chrome/Edge/YouTube đang mở." };
+  }
+
+  await sleep(120);
+  await winAgentKeys(vks);
+  return { ok: true, data: { action, window: focused.data } };
 }
 
 async function openUrl(url: string): Promise<ToolExecutionResult> {
@@ -266,6 +504,15 @@ async function openUrl(url: string): Promise<ToolExecutionResult> {
   }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     return { ok: false, error: "Chỉ cho phép mở URL http:// hoặc https://." };
+  }
+  if (
+    parsed.hostname.toLowerCase().endsWith("youtube.com") &&
+    parsed.pathname === "/results"
+  ) {
+    const searchQuery = parsed.searchParams.get("search_query")?.trim();
+    if (searchQuery) {
+      return playYouTube(searchQuery, 1);
+    }
   }
   await shell.openExternal(parsed.toString());
   return { ok: true, data: { opened: parsed.toString() } };
@@ -343,25 +590,7 @@ async function setVolume(action: string, steps: number): Promise<ToolExecutionRe
     return { ok: false, error: `Hành động âm lượng không hợp lệ: ${action}` };
   }
   const count = action === "mute_toggle" ? 1 : Math.max(1, Math.min(15, Math.round(steps || 3)));
-  const script = `
-Add-Type -TypeDefinition @"
-using System.Runtime.InteropServices;
-public class TjVol {
-  [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, int dwExtraInfo);
-  public static void Tap(byte vk, int count) {
-    for (int i = 0; i < count; i++) {
-      keybd_event(vk, 0, 0, 0);
-      keybd_event(vk, 0, 2, 0);
-    }
-  }
-}
-"@
-[TjVol]::Tap(${vk}, ${count})
-`;
-  const res = await runPowerShell(script, 5000);
-  if (res.exitCode !== 0) {
-    return { ok: false, error: res.stderr.trim() || "Không thể chỉnh âm lượng." };
-  }
+  await winAgentVolume(vk, count);
   return { ok: true, data: { action, steps: count } };
 }
 
@@ -407,92 +636,207 @@ async function searchFiles(query: string, folder: string): Promise<ToolExecution
   return { ok: true, data: { folder: root, query, count: matches.length, matches } };
 }
 
+export function registerCapturedElements(
+  elements: MarkedUiElement[],
+  width: number,
+  height: number
+): void {
+  storeSomElements(elements, width, height);
+}
+
+function storeSomElements(elements: MarkedUiElement[], width: number, height: number): void {
+  lastMarkedElements = new Map<number, MarkedUiElement>();
+  for (const el of elements) {
+    lastMarkedElements.set(el.id, el);
+  }
+  if (width > 0 && height > 0) {
+    lastPhysicalScreen = { width, height };
+  }
+}
+
 async function captureScreenContext(includeUiElements: boolean): Promise<ToolExecutionResult> {
-  const frame = await captureCompressedScreenFrame(44_000);
-  const display = screen.getPrimaryDisplay();
-  const { bounds } = display;
-
-  let activeWindow = "";
-  let uiElements: Array<{ name: string; type: string; x: number; y: number }> = [];
-
-  if (includeUiElements) {
-    const script = `
-$ErrorActionPreference = 'SilentlyContinue'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-public class TjFg {
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int maxCount);
-  public static string Title() {
-    var sb = new StringBuilder(512);
-    GetWindowText(GetForegroundWindow(), sb, 512);
-    return sb.ToString();
+  try {
+    const som = await captureSetOfMark({
+      includeUi: includeUiElements,
+      drawMarks: includeUiElements,
+      maxElements: 60,
+      maxWidth: 1280,
+      quality: 72
+    });
+    storeSomElements(som.elements, som.screenWidth, som.screenHeight);
+    return {
+      ok: true,
+      screenFrameBase64: som.imageBase64,
+      data: {
+        resolution: { width: som.screenWidth, height: som.screenHeight },
+        capturedFrameBytes: som.byteLength,
+        activeWindow: som.activeWindow,
+        elementCount: som.elements.length,
+        elementsSummary: formatMarkedElementsTable(som.elements)
+      }
+    };
+  } catch {
+    const frame = await captureCompressedScreenFrame(44_000);
+    const display = screen.getPrimaryDisplay();
+    return {
+      ok: true,
+      screenFrameBase64: frame.base64,
+      data: {
+        resolution: { width: display.bounds.width, height: display.bounds.height },
+        capturedFrameBytes: frame.byteLength,
+        activeWindow: "",
+        elementCount: 0,
+        elementsSummary: "(Chụp màn hình dự phòng — không có danh sách Set-of-Mark.)"
+      }
+    };
   }
 }
-"@
-$hwnd = [TjFg]::GetForegroundWindow()
-$title = [TjFg]::Title()
-$els = @()
-if ($hwnd -ne [IntPtr]::Zero) {
-  $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-  if ($root -ne $null) {
-    $cond = New-Object System.Windows.Automation.OrCondition(
-      (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
-      (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)),
-      (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Hyperlink)),
-      (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)),
-      (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem))
-    )
-    $found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
-    $max = [Math]::Min($found.Count, 80)
-    for ($i = 0; $i -lt $max -and $els.Count -lt 40; $i++) {
-      $el = $found.Item($i)
-      $name = $el.Current.Name
-      $rect = $el.Current.BoundingRectangle
-      if (-not $name -or $rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
-      $cx = $rect.X + ($rect.Width / 2.0)
-      $cy = $rect.Y + ($rect.Height / 2.0)
-      $nx = [int][Math]::Round((($cx - ${bounds.x}) / ${Math.max(1, bounds.width)}) * 1000.0)
-      $ny = [int][Math]::Round((($cy - ${bounds.y}) / ${Math.max(1, bounds.height)}) * 1000.0)
-      if ($nx -ge 0 -and $nx -le 1000 -and $ny -ge 0 -and $ny -le 1000) {
-        $els += [PSCustomObject]@{
-          name = $name.Substring(0, [Math]::Min($name.Length, 60))
-          type = $el.Current.ControlType.ProgrammaticName.Replace("ControlType.", "")
-          x = $nx
-          y = $ny
-        }
-      }
-    }
+
+async function capturePostActionVerification(): Promise<{
+  screenFrameBase64?: string;
+  activeWindow?: string;
+  elementCount?: number;
+  elementsSummary?: string;
+}> {
+  await sleep(350);
+  try {
+    const som = await captureSetOfMark({
+      includeUi: true,
+      drawMarks: true,
+      maxElements: 60,
+      maxWidth: 1280,
+      quality: 72
+    });
+    storeSomElements(som.elements, som.screenWidth, som.screenHeight);
+    return {
+      screenFrameBase64: som.imageBase64,
+      activeWindow: som.activeWindow,
+      elementCount: som.elements.length,
+      elementsSummary: formatMarkedElementsTable(som.elements)
+    };
+  } catch {
+    return {};
   }
 }
-[PSCustomObject]@{ activeWindow = $title; uiElements = $els } | ConvertTo-Json -Compress -Depth 4
-`;
-    const res = await runPowerShell(script, 7000);
-    if (res.exitCode === 0 && res.stdout.trim()) {
-      try {
-        const parsed = JSON.parse(res.stdout.trim()) as {
-          activeWindow?: string;
-          uiElements?: Array<{ name: string; type: string; x: number; y: number }>;
-        };
-        activeWindow = parsed.activeWindow ?? "";
-        uiElements = Array.isArray(parsed.uiElements) ? parsed.uiElements : [];
-      } catch {
-        // Leave empty on parse failure
-      }
-    }
+
+async function clickElement(
+  id: number,
+  action: string,
+  hooks: ToolRuntimeHooks
+): Promise<ToolExecutionResult> {
+  assertActive();
+  if (checkUserMouseHijack()) {
+    hooks.notifyKilled("Chủ nhân đã giành lại quyền điều khiển chuột");
+    return { ok: false, error: "Linh trận đã tạm dừng vì chủ nhân di chuyển chuột." };
+  }
+  const el = lastMarkedElements.get(Math.round(id));
+  if (!el) {
+    return {
+      ok: false,
+      error: `Không tìm thấy phần tử [${id}]. Hãy gọi capture_screen_context trước để lấy danh sách Set-of-Mark mới nhất.`
+    };
   }
 
+  const bounds = screen.getPrimaryDisplay().bounds;
+  hooks.emitHighlight({
+    id: crypto.randomUUID(),
+    x: (el.x / 1000) * bounds.width,
+    y: (el.y / 1000) * bounds.height,
+    label: `[${el.id}] ${el.name || el.type}`,
+    style: "click",
+    durationMs: 1100
+  });
+
+  await sleep(160);
+  assertActive();
+
+  const safeAction =
+    action === "double_click" || action === "right_click" ? action : "click";
+  const lx = Math.round(bounds.x + (el.x / 1000) * bounds.width);
+  const ly = Math.round(bounds.y + (el.y / 1000) * bounds.height);
+  recordProgrammaticCursor(lx, ly);
+  await winAgentMouse(safeAction, el.screenX, el.screenY, 0);
+  recordProgrammaticCursor(lx, ly);
+
+  const verify = await capturePostActionVerification();
   return {
     ok: true,
-    screenFrameBase64: frame.base64,
+    screenFrameBase64: verify.screenFrameBase64,
     data: {
-      resolution: { width: bounds.width, height: bounds.height },
-      capturedFrameBytes: frame.byteLength,
-      activeWindow,
-      uiElements
+      clicked: { id: el.id, name: el.name, type: el.type, action: safeAction },
+      activeWindow: verify.activeWindow,
+      elementCount: verify.elementCount,
+      elementsSummary: verify.elementsSummary
+    }
+  };
+}
+
+async function typeIntoElement(
+  id: number,
+  text: string,
+  clearFirst: boolean,
+  pressEnter: boolean,
+  hooks: ToolRuntimeHooks
+): Promise<ToolExecutionResult> {
+  assertActive();
+  if (checkUserMouseHijack()) {
+    hooks.notifyKilled("Chủ nhân đã giành lại quyền điều khiển chuột");
+    return { ok: false, error: "Linh trận đã tạm dừng vì chủ nhân di chuyển chuột." };
+  }
+  const el = lastMarkedElements.get(Math.round(id));
+  if (!el) {
+    return {
+      ok: false,
+      error: `Không tìm thấy ô nhập liệu [${id}]. Hãy gọi capture_screen_context trước để lấy danh sách Set-of-Mark mới nhất.`
+    };
+  }
+
+  const bounds = screen.getPrimaryDisplay().bounds;
+  hooks.emitHighlight({
+    id: crypto.randomUUID(),
+    x: (el.x / 1000) * bounds.width,
+    y: (el.y / 1000) * bounds.height,
+    label: `[${el.id}] Nhập: ${text.slice(0, 20)}`,
+    style: "click",
+    durationMs: 1200
+  });
+
+  await sleep(140);
+  assertActive();
+
+  const lx = Math.round(bounds.x + (el.x / 1000) * bounds.width);
+  const ly = Math.round(bounds.y + (el.y / 1000) * bounds.height);
+  recordProgrammaticCursor(lx, ly);
+  await winAgentMouse("click", el.screenX, el.screenY, 0);
+  await sleep(120);
+
+  if (clearFirst) {
+    await winAgentKeys([0x11, 0x41]); // Ctrl+A
+    await sleep(60);
+  }
+
+  const prevClip = await clipboard.readText();
+  await clipboard.writeText(text);
+  await sleep(60);
+  await winAgentKeys([0x11, 0x56]); // Ctrl+V
+  await sleep(100);
+  await clipboard.writeText(prevClip);
+
+  if (pressEnter) {
+    await sleep(80);
+    await winAgentKeys([0x0d]); // Enter
+  }
+
+  recordProgrammaticCursor(lx, ly);
+  const verify = await capturePostActionVerification();
+  return {
+    ok: true,
+    screenFrameBase64: verify.screenFrameBase64,
+    data: {
+      typedInto: { id: el.id, name: el.name, length: text.length, pressEnter },
+      activeWindow: verify.activeWindow,
+      elementCount: verify.elementCount,
+      elementsSummary: verify.elementsSummary
     }
   };
 }
@@ -508,13 +852,15 @@ async function mouseAction(
   }
 
   const action = asString(args.action, "click");
-  const nx = asNumber(args.x, 500);
-  const ny = asNumber(args.y, 500);
+  const nx = Math.max(0, Math.min(1000, asNumber(args.x, 500)));
+  const ny = Math.max(0, Math.min(1000, asNumber(args.y, 500)));
   const scrollDelta = asNumber(args.scroll_delta, -360);
   const label = asString(args.label, action === "scroll" ? "Cuộn trang" : "Điểm linh trận");
 
   const bounds = screen.getPrimaryDisplay().bounds;
   const pt = normalizedToScreen(nx, ny, bounds);
+  const physX = Math.round((nx / 1000) * lastPhysicalScreen.width);
+  const physY = Math.round((ny / 1000) * lastPhysicalScreen.height);
 
   hooks.emitHighlight({
     id: crypto.randomUUID(),
@@ -525,77 +871,30 @@ async function mouseAction(
     durationMs: 1100
   });
 
-  await sleep(220);
+  await sleep(180);
   assertActive();
 
   recordProgrammaticCursor(pt.x, pt.y);
-
-  const script = `
-Add-Type -TypeDefinition @"
-using System.Runtime.InteropServices;
-public class TjMouse {
-  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
-  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, int dwExtraInfo);
-  public const uint LEFTDOWN = 0x0002;
-  public const uint LEFTUP = 0x0004;
-  public const uint RIGHTDOWN = 0x0008;
-  public const uint RIGHTUP = 0x0010;
-  public const uint WHEEL = 0x0800;
-  public static void Act(string action, int x, int y, int wheel) {
-    SetCursorPos(x, y);
-    if (action == "click") {
-      mouse_event(LEFTDOWN, 0, 0, 0, 0);
-      mouse_event(LEFTUP, 0, 0, 0, 0);
-    } else if (action == "double_click") {
-      mouse_event(LEFTDOWN, 0, 0, 0, 0);
-      mouse_event(LEFTUP, 0, 0, 0, 0);
-      System.Threading.Thread.Sleep(60);
-      mouse_event(LEFTDOWN, 0, 0, 0, 0);
-      mouse_event(LEFTUP, 0, 0, 0, 0);
-    } else if (action == "right_click") {
-      mouse_event(RIGHTDOWN, 0, 0, 0, 0);
-      mouse_event(RIGHTUP, 0, 0, 0, 0);
-    } else if (action == "scroll") {
-      mouse_event(WHEEL, 0, 0, wheel, 0);
-    }
-  }
-}
-"@
-[TjMouse]::Act(${psQuote(action)}, ${pt.x}, ${pt.y}, ${Math.round(scrollDelta)})
-`;
-  const res = await runPowerShell(script, 5000);
-  if (res.exitCode !== 0) {
-    return { ok: false, error: res.stderr.trim() || "Thao tác chuột thất bại." };
-  }
-
+  await winAgentMouse(action, physX, physY, Math.round(scrollDelta));
   recordProgrammaticCursor(pt.x, pt.y);
-  return { ok: true, data: { action, screenX: pt.x, screenY: pt.y } };
+
+  const verify = action === "move" ? {} : await capturePostActionVerification();
+  return {
+    ok: true,
+    screenFrameBase64: verify.screenFrameBase64,
+    data: {
+      action,
+      screenX: physX,
+      screenY: physY,
+      activeWindow: verify.activeWindow,
+      elementCount: verify.elementCount,
+      elementsSummary: verify.elementsSummary
+    }
+  };
 }
 
 async function sendVirtualKeys(vkCodes: number[]): Promise<void> {
-  const arrLiteral = vkCodes.join(",");
-  const script = `
-Add-Type -TypeDefinition @"
-using System.Runtime.InteropServices;
-public class TjKeys {
-  [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, int dwExtraInfo);
-  public static void Combo(byte[] vks) {
-    for (int i = 0; i < vks.Length; i++) {
-      keybd_event(vks[i], 0, 0, 0);
-    }
-    System.Threading.Thread.Sleep(35);
-    for (int i = vks.Length - 1; i >= 0; i--) {
-      keybd_event(vks[i], 0, 2, 0);
-    }
-  }
-}
-"@
-[TjKeys]::Combo([byte[]]@(${arrLiteral}))
-`;
-  const res = await runPowerShell(script, 5000);
-  if (res.exitCode !== 0) {
-    throw new Error(res.stderr.trim() || "Không thể gửi phím bấm.");
-  }
+  await winAgentKeys(vkCodes);
 }
 
 async function keyboardAction(args: Record<string, unknown>): Promise<ToolExecutionResult> {
@@ -693,6 +992,18 @@ export async function executeTool(
       case "open_url":
         result = await openUrl(asString(safeArgs.url));
         break;
+      case "play_youtube":
+        result = await playYouTube(asString(safeArgs.query), asNumber(safeArgs.index, 1));
+        break;
+      case "media_control":
+        result = await mediaControl(
+          asString(safeArgs.action, "play_pause"),
+          asNumber(safeArgs.steps, 1)
+        );
+        break;
+      case "browser_tab_action":
+        result = await browserTabAction(asString(safeArgs.action, "next_tab"));
+        break;
       case "manage_window":
         result = await manageWindow(asString(safeArgs.title_query), asString(safeArgs.action, "focus"));
         break;
@@ -716,6 +1027,22 @@ export async function executeTool(
         break;
       case "capture_screen_context":
         result = await captureScreenContext(safeArgs.include_ui_elements !== false);
+        break;
+      case "click_element":
+        result = await clickElement(
+          asNumber(safeArgs.id, 0),
+          asString(safeArgs.action, "click"),
+          hooks
+        );
+        break;
+      case "type_into_element":
+        result = await typeIntoElement(
+          asNumber(safeArgs.id, 0),
+          asString(safeArgs.text),
+          safeArgs.clear_first !== false,
+          Boolean(safeArgs.press_enter),
+          hooks
+        );
         break;
       case "highlight_screen_region": {
         const bounds = screen.getPrimaryDisplay().bounds;
@@ -746,6 +1073,86 @@ export async function executeTool(
       case "run_safe_command":
         result = await runSafeCommand(asString(safeArgs.command), hooks);
         break;
+      case "remember_fact": {
+        const fact = upsertMemoryFact(
+          asString(safeArgs.key),
+          asString(safeArgs.value),
+          asString(safeArgs.category, "preference")
+        );
+        result = { ok: true, data: fact };
+        break;
+      }
+      case "recall_memory": {
+        const facts = searchMemories(asString(safeArgs.query));
+        result = { ok: true, data: { count: facts.length, facts } };
+        break;
+      }
+      case "save_routine": {
+        const triggers = Array.isArray(safeArgs.triggers)
+          ? safeArgs.triggers.filter((t): t is string => typeof t === "string")
+          : [];
+        const steps = Array.isArray(safeArgs.steps)
+          ? (safeArgs.steps as Array<{ tool: string; args: Record<string, unknown> }>).filter(
+              (s) => s && typeof s.tool === "string"
+            )
+          : [];
+        const saved = upsertRoutine({
+          name: asString(safeArgs.name),
+          triggers,
+          steps,
+          replyZh: "谨遵主命，已将新阵法铭记于心。",
+          replyVi: `Đã ghi nhớ thói quen "${asString(safeArgs.name)}".`
+        });
+        result = { ok: true, data: saved };
+        break;
+      }
+      case "run_routine": {
+        const q = asString(safeArgs.name_or_id).toLowerCase().trim();
+        const store = loadMemoryStore();
+        const routine = store.routines.find(
+          (r) =>
+            r.id.toLowerCase() === q ||
+            r.name.toLowerCase().includes(q) ||
+            r.triggers.some((t) => t.toLowerCase().includes(q))
+        );
+        if (!routine) {
+          result = { ok: false, error: `Không tìm thấy thói quen "${q}".` };
+          break;
+        }
+        const executed: string[] = [];
+        for (const step of routine.steps) {
+          if (step.tool === "run_routine") continue;
+          executed.push(step.tool);
+          await executeTool(step.tool, step.args || {}, hooks);
+        }
+        result = { ok: true, data: { routine: routine.name, executed } };
+        break;
+      }
+      case "browser_navigate": {
+        const nav = await cdpNavigate(asString(safeArgs.url));
+        result = { ok: true, data: nav };
+        break;
+      }
+      case "browser_read_page": {
+        const snap = await cdpReadPage(asNumber(safeArgs.limit, 50));
+        result = { ok: true, data: snap };
+        break;
+      }
+      case "browser_click": {
+        const clicked = await cdpClickElement(asNumber(safeArgs.id, 0));
+        result = { ok: true, data: clicked };
+        break;
+      }
+      case "browser_type": {
+        const typed = await cdpTypeElement(
+          asNumber(safeArgs.id, 0),
+          asString(safeArgs.text),
+          safeArgs.clear_first !== false,
+          Boolean(safeArgs.press_enter)
+        );
+        result = { ok: true, data: typed };
+        break;
+      }
       default:
         result = { ok: false, error: `Chưa hỗ trợ pháp thuật/công cụ: ${name}` };
         break;

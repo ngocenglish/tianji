@@ -3,6 +3,7 @@ import type {
   ConfirmationRequest,
   HighlightPayload,
   SafetyStatus,
+  TelemetrySummary,
   TianjiBridge,
   TianjiConfig,
   TianjiConfigUpdate
@@ -28,6 +29,9 @@ const bridge: TianjiBridge = {
     mode: "wake" | "command",
     wakePhrases: string[]
   ) => ipcRenderer.invoke("stt:transcribe", samples, mode, wakePhrases),
+  getTelemetrySummary: () => ipcRenderer.invoke("telemetry:get"),
+  getMemoryOverview: () => ipcRenderer.invoke("memory:overview"),
+  launchDebugBrowser: () => ipcRenderer.invoke("browser:launch-debug"),
   resetChatHistory: () => ipcRenderer.invoke("chat:reset-history"),
   captureScreenFrame: (maxBytes?: number) =>
     ipcRenderer.invoke("screen:capture-frame", maxBytes),
@@ -89,6 +93,27 @@ const bridge: TianjiBridge = {
       callback(cfg);
     ipcRenderer.on("config:updated", handler);
     return () => ipcRenderer.removeListener("config:updated", handler);
+  },
+
+  onAgentProgress: (callback: (status: string) => void) => {
+    const handler = (_ev: Electron.IpcRendererEvent, status: string) =>
+      callback(status);
+    ipcRenderer.on("agent:progress", handler);
+    return () => ipcRenderer.removeListener("agent:progress", handler);
+  },
+
+  onSpeechChunk: (callback: (sentence: string) => void) => {
+    const handler = (_ev: Electron.IpcRendererEvent, sentence: string) =>
+      callback(sentence);
+    ipcRenderer.on("agent:speech-chunk", handler);
+    return () => ipcRenderer.removeListener("agent:speech-chunk", handler);
+  },
+
+  onTelemetryUpdated: (callback: (summary: TelemetrySummary) => void) => {
+    const handler = (_ev: Electron.IpcRendererEvent, summary: TelemetrySummary) =>
+      callback(summary);
+    ipcRenderer.on("telemetry:updated", handler);
+    return () => ipcRenderer.removeListener("telemetry:updated", handler);
   }
 };
 

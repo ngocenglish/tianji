@@ -14,16 +14,19 @@ export interface WakeListenerCallbacks {
   onStatus: (status: WakeListenerStatus, detail?: string, progress?: number) => void;
   onWakeDetected: (event: WakeDetectedEvent) => void;
   onCommandHeard?: (transcript: string) => void;
+  onBargeIn?: () => void;
   onAmplitude?: (level: number) => void;
 }
 
 const TARGET_SAMPLE_RATE = 16_000;
-const PRE_ROLL_SAMPLES = Math.floor(TARGET_SAMPLE_RATE * 0.25); // 250ms
+const PRE_ROLL_SAMPLES = Math.floor(TARGET_SAMPLE_RATE * 0.45); // 450ms
 const MIN_SPEECH_SAMPLES = Math.floor(TARGET_SAMPLE_RATE * 0.32); // 320ms
-const MAX_WAKE_SAMPLES = Math.floor(TARGET_SAMPLE_RATE * 2.6); // 2.6s
-const MAX_COMMAND_SAMPLES = Math.floor(TARGET_SAMPLE_RATE * 7.5); // 7.5s
-const WAKE_SILENCE_HANGOVER_MS = 420;
-const COMMAND_SILENCE_HANGOVER_MS = 750;
+const MAX_WAKE_SAMPLES = Math.floor(TARGET_SAMPLE_RATE * 3.0); // 3.0s
+const MAX_COMMAND_SAMPLES = Math.floor(TARGET_SAMPLE_RATE * 11.0); // 11.0s
+const WAKE_SILENCE_HANGOVER_MS = 380;
+const COMMAND_SILENCE_HANGOVER_MS = 820;
+const BARGE_IN_RMS = 0.085;
+const BARGE_IN_HOLD_MS = 240;
 
 function downsampleTo16k(input: Float32Array, inputRate: number): Float32Array {
   if (inputRate === TARGET_SAMPLE_RATE) {
@@ -32,16 +35,14 @@ function downsampleTo16k(input: Float32Array, inputRate: number): Float32Array {
   const ratio = inputRate / TARGET_SAMPLE_RATE;
   const outLen = Math.max(1, Math.round(input.length / ratio));
   const out = new Float32Array(outLen);
+  const lastIdx = input.length - 1;
   for (let i = 0; i < outLen; i++) {
-    const start = Math.floor(i * ratio);
-    const end = Math.min(input.length, Math.floor((i + 1) * ratio));
-    let sum = 0;
-    let count = 0;
-    for (let j = start; j < end; j++) {
-      sum += input[j];
-      count += 1;
-    }
-    out[i] = count > 0 ? sum / count : input[Math.min(start, input.length - 1)];
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const a = input[Math.min(lastIdx, idx)];
+    const b = input[Math.min(lastIdx, idx + 1)];
+    out[i] = a + (b - a) * frac;
   }
   return out;
 }
@@ -83,6 +84,8 @@ export class WakeWordListener {
   private preRoll: Float32Array = new Float32Array(0);
   private speechChunks: Float32Array[] = [];
   private cooldownUntil = 0;
+  private bargeInWatch = false;
+  private bargeInStartMs = 0;
 
   constructor(callbacks: WakeListenerCallbacks) {
     this.callbacks = callbacks;
@@ -100,6 +103,14 @@ export class WakeWordListener {
     this.mode = mode;
     this.generation += 1;
     this.resetVad();
+  }
+
+  setBargeInWatch(enabled: boolean): void {
+    this.bargeInWatch = enabled;
+    this.bargeInStartMs = 0;
+    if (enabled) {
+      this.resetVad();
+    }
   }
 
   updatePhrases(phrases: string[]): void {
@@ -170,15 +181,20 @@ export class WakeWordListener {
   private async transcribeViaNative(audio: Float32Array, myGen: number): Promise<void> {
     this.workerBusy = true;
     try {
+      const aligned = new Float32Array(audio);
       const res = await window.tianji.transcribeLocalAudio(
-        audio,
+        aligned,
         this.mode,
         this.phrases
       );
       if (myGen !== this.generation || !this.active) return;
       this.handleTranscribedText(res.text);
-    } catch {
-      // Ignore transient local STT errors
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn("[TianJi STT] Native transcription failed:", msg);
+      if (myGen === this.generation && this.active) {
+        this.callbacks.onStatus("error", `Lỗi STT cục bộ: ${msg}`);
+      }
     } finally {
       this.workerBusy = false;
     }
@@ -261,7 +277,23 @@ export class WakeWordListener {
       }
 
       const now = Date.now();
-      const threshold = Math.max(0.018, this.noiseFloor * 2.8);
+      if (this.bargeInWatch) {
+        if (rms >= BARGE_IN_RMS) {
+          if (this.bargeInStartMs === 0) {
+            this.bargeInStartMs = now;
+          } else if (now - this.bargeInStartMs >= BARGE_IN_HOLD_MS) {
+            this.bargeInStartMs = 0;
+            this.bargeInWatch = false;
+            this.resetVad();
+            this.callbacks.onBargeIn?.();
+          }
+        } else {
+          this.bargeInStartMs = 0;
+        }
+        return;
+      }
+
+      const threshold = Math.max(0.014, this.noiseFloor * 2.4);
 
       if (!this.inSpeech) {
         // Slowly track ambient noise floor within safe bounds
@@ -291,7 +323,7 @@ export class WakeWordListener {
       } else {
         this.speechChunks.push(chunk);
         this.speechSamples += chunk.length;
-        if (rms > Math.max(0.014, threshold * 0.8)) {
+        if (rms > Math.max(0.011, threshold * 0.72)) {
           this.lastVoiceMs = now;
         }
 

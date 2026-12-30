@@ -7,13 +7,17 @@ import type {
 } from "../shared/types";
 import { getPublicConfig, resolveApiKey } from "./config";
 import { isEdgeVoice } from "./edgeTts";
+import { formatMemoriesForPrompt, loadMemoryStore } from "./memoryStore";
 import { buildSystemPrompt } from "./promptBuilder";
+import { sanitizeSttTranscript, type SttMode } from "../shared/sttFilter";
 import {
   hasCjkCharacters,
   lookupKnownViTranslation,
   splitZhAndVi
 } from "../shared/replyParser";
 import { TIANJI_TOOLS } from "./toolDefs";
+import { captureSetOfMark, formatMarkedElementsTable } from "./winAgent";
+import { registerCapturedElements } from "./windowsTools";
 
 export { buildSystemPrompt };
 
@@ -88,11 +92,17 @@ export async function listChineseAndVietnameseVoices(): Promise<VoiceCatalogItem
   return CURATED_FEMALE_VOICES;
 }
 
-const FALLBACK_TEXT_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash"];
+const FALLBACK_TEXT_MODELS = ["gemini-3.5-flash", "gemini-3.5-flash-lite"];
+
+export interface TextCommandOptions {
+  includeScreen?: boolean;
+  onProgress?: (msg: string) => void;
+}
 
 export async function runTextCommandTurn(
   userText: string,
-  toolRunner: (name: string, args: Record<string, unknown>) => Promise<ToolExecutionResult>
+  toolRunner: (name: string, args: Record<string, unknown>) => Promise<ToolExecutionResult>,
+  options: TextCommandOptions = {}
 ): Promise<TextCommandFallbackResult> {
   const apiKey = resolveApiKey();
   if (!apiKey) {
@@ -101,14 +111,16 @@ export async function runTextCommandTurn(
 
   const config = getPublicConfig();
   const client = new GoogleGenAI({ apiKey });
+  const mem = loadMemoryStore();
   const basePrompt = buildSystemPrompt({
     wakePhrases: config.wakePhrases,
     readyGreeting: config.readyGreeting,
-    voiceStyle: config.voiceStyle
+    voiceStyle: config.voiceStyle,
+    memoryContext: formatMemoriesForPrompt(mem.facts, mem.routines)
   });
   const systemInstruction =
     config.voiceStyle === "guofeng_zh"
-      ? `${basePrompt}\n\nĐịnh dạng bắt buộc cho phản hồi văn bản:\n- Luôn trả lời trên đúng 1 dòng theo mẫu: <câu tiếng Trung cổ phong> ||VI|| <bản dịch tiếng Việt ngắn gọn>\n- Ví dụ: 谨遵主命，已为主人打开。 ||VI|| Tuân lệnh chủ nhân, đã mở giúp người.`
+      ? `${basePrompt}\n\nĐịnh dạng bắt buộc cho phản hồi văn bản:\n- CHỈ sau khi đã gọi tool xong (hoặc khi chủ nhân chỉ trò chuyện không cần thao tác máy), mới trả lời trên đúng 1 dòng theo mẫu: <câu tiếng Trung cổ phong> ||VI|| <bản dịch tiếng Việt ngắn gọn>\n- Trả lời trực tiếp kết quả thực tế (nếu tool báo lỗi thì nói rõ lỗi, không bịa thành công).`
       : basePrompt;
 
   const functionDeclarations = TIANJI_TOOLS.map((t) => ({
@@ -117,16 +129,43 @@ export async function runTextCommandTurn(
     parametersJsonSchema: t.parameters
   }));
 
+  const initialParts: Array<Record<string, unknown>> = [{ text: userText }];
+  if (options.includeScreen) {
+    options.onProgress?.("Thiên Nhãn đang quét màn hình Set-of-Mark...");
+    try {
+      const som = await captureSetOfMark({
+        includeUi: true,
+        drawMarks: true,
+        maxElements: 60,
+        maxWidth: 1280,
+        quality: 72
+      });
+      registerCapturedElements(som.elements, som.screenWidth, som.screenHeight);
+      initialParts.push({
+        text: `Ảnh chụp màn hình hiện tại (cửa sổ: "${som.activeWindow}").\nDanh sách phần tử Set-of-Mark:\n${formatMarkedElementsTable(som.elements)}`
+      });
+      initialParts.push({
+        inlineData: {
+          mimeType: "image/jpeg",
+          data: som.imageBase64
+        }
+      });
+    } catch {
+      // Proceed without initial screenshot
+    }
+  }
+
+  const maxHops = 10;
   const toolsExecuted: string[] = [];
   let lastError: unknown = null;
 
   for (const model of FALLBACK_TEXT_MODELS) {
     try {
       const contents: Array<Record<string, unknown>> = [
-        { role: "user", parts: [{ text: userText }] }
+        { role: "user", parts: initialParts }
       ];
 
-      for (let hop = 0; hop < 3; hop++) {
+      for (let hop = 0; hop < maxHops; hop++) {
         const res = await client.models.generateContent({
           model,
           contents: contents as never,
@@ -159,20 +198,34 @@ export async function runTextCommandTurn(
         }
 
         const responseParts: Array<Record<string, unknown>> = [];
+        let latestFrameBase64: string | undefined;
         for (const call of calls) {
           if (!call.name) continue;
+          options.onProgress?.(`Bước ${hop + 1}/${maxHops}: ${call.name}...`);
           toolsExecuted.push(call.name);
           const args =
             call.args && typeof call.args === "object"
               ? (call.args as Record<string, unknown>)
               : {};
           const toolRes = await toolRunner(call.name, args);
+          if (toolRes.screenFrameBase64) {
+            latestFrameBase64 = toolRes.screenFrameBase64;
+          }
           responseParts.push({
             functionResponse: {
               name: call.name,
               response: toolRes.ok
                 ? (toolRes.data ?? { ok: true })
                 : { error: toolRes.error ?? "failed" }
+            }
+          });
+        }
+
+        if (latestFrameBase64) {
+          responseParts.push({
+            inlineData: {
+              mimeType: "image/jpeg",
+              data: latestFrameBase64
             }
           });
         }
@@ -225,4 +278,43 @@ export async function translateChineseToVietnamese(zhText: string): Promise<stri
     }
   }
   return "";
+}
+
+export async function transcribeAudioWithGemini(
+  wavBuffer: Buffer,
+  mode: SttMode,
+  wakePhrases: string[]
+): Promise<string> {
+  const apiKey = resolveApiKey();
+  if (!apiKey) {
+    throw new Error("Thiếu Gemini API Key cho STT.");
+  }
+  const client = new GoogleGenAI({ apiKey });
+  const vocab =
+    mode === "wake"
+      ? wakePhrases.join(", ")
+      : `${wakePhrases.join(", ")}, YouTube, Chrome, VS Code, Spotify, Zalo, Facebook, Google`;
+  const prompt = `Chép lại chính xác lời nói tiếng Việt (có thể xen từ tiếng Anh như YouTube, Chrome, Spotify) trong đoạn âm thanh này. Từ vựng gợi ý: ${vocab}. Chỉ trả về đúng văn bản nghe được, không giải thích, không thêm dấu ngoặc kép; nếu không có giọng nói rõ ràng hãy trả về chuỗi rỗng.`;
+
+  const res = await client.models.generateContent({
+    model: "gemini-3.5-flash-lite",
+    contents: [
+      {
+        role: "user",
+        parts: [
+          { text: prompt },
+          {
+            inlineData: {
+              mimeType: "audio/wav",
+              data: wavBuffer.toString("base64")
+            }
+          }
+        ]
+      }
+    ] as never,
+    config: {
+      temperature: 0
+    }
+  });
+  return sanitizeSttTranscript((res.text ?? "").trim(), mode);
 }

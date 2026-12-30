@@ -128,7 +128,7 @@ function createBaguaRingTexture(): THREE.CanvasTexture {
 
   // Eight Trigrams carved cleanly along the band
   ctx.fillStyle = "#f2e5c6";
-  ctx.font = "bold 46px 'Segoe UI Symbol', 'Palatino Linotype', serif";
+  ctx.font = "400 46px 'Segoe UI Symbol', 'Noto Serif SC', serif";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   for (let i = 0; i < TRIGRAMS.length; i++) {
@@ -178,7 +178,7 @@ function createSealSpriteTexture(sealHex: string): THREE.CanvasTexture {
 
   // Crisp 天机 glyphs
   ctx.fillStyle = "#f7f2e8";
-  ctx.font = "bold 62px 'Palatino Linotype', 'Microsoft YaHei', Georgia, serif";
+  ctx.font = "400 72px 'Ma Shan Zheng', 'Noto Serif SC', 'SimSun', serif";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillText("天机", s / 2, s / 2 + 4);
