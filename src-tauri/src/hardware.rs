@@ -119,13 +119,14 @@ fn compute_hardware_profile() -> HardwareProfile {
         ("CPU Only".to_string(), "unknown".to_string(), 0, false)
     };
 
-    let recommended_stt = if crate::stt::is_zipformer_available() {
-        "zipformer_vi".to_string()
-    } else if has_nvidia_cuda
+    let cuda_turbo_ready = has_nvidia_cuda
         && crate::stt::whisper_cuda_bin_path().exists()
-        && crate::stt::stt_dir().join("ggml-large-v3-turbo-q5_0.bin").exists()
-    {
+        && crate::stt::stt_dir().join("ggml-large-v3-turbo-q5_0.bin").exists();
+
+    let recommended_stt = if cuda_turbo_ready {
         "accurate_turbo".to_string()
+    } else if crate::stt::is_zipformer_available() {
+        "zipformer_vi".to_string()
     } else {
         "fast_small".to_string()
     };

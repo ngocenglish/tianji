@@ -124,9 +124,16 @@ impl RnnoiseStream {
     }
 }
 
-/// Remove DC offset, reject quiet noise, and apply gentle RMS normalization (max gain 2.4×).
+#[derive(Debug, Clone)]
+pub(crate) struct VadSegment {
+    pub start: usize,
+    pub len: usize,
+    pub samples: Vec<f32>,
+}
+
+/// Remove DC offset, reject quiet noise, and apply USB-mic-friendly RMS normalization (max gain 8.0×).
 pub fn normalize_speech_gentle(samples: &[f32]) -> Option<Vec<f32>> {
-    if samples.len() < 3200 {
+    if samples.len() < 2_400 {
         return None;
     }
     let mean = samples.iter().sum::<f32>() / samples.len() as f32;
@@ -142,13 +149,13 @@ pub fn normalize_speech_gentle(samples: &[f32]) -> Option<Vec<f32>> {
         }
     }
     let rms = (sq / centered.len() as f64).sqrt() as f32;
-    if rms < 0.010 || peak < 0.035 {
+    if rms < 0.003 || peak < 0.015 {
         return None;
     }
 
-    let target_rms = 0.11f32;
-    let max_safe_gain = 0.85 / peak.max(1e-6);
-    let gain = (target_rms / rms.max(1e-6)).min(2.0).min(max_safe_gain).max(1.0);
+    let target_rms = 0.12f32;
+    let max_safe_gain = 0.88 / peak.max(1e-6);
+    let gain = (target_rms / rms.max(1e-6)).min(8.0).min(max_safe_gain).max(1.0);
     if gain > 1.001 {
         for s in &mut centered {
             *s = (*s * gain).clamp(-1.0, 1.0);
@@ -279,9 +286,9 @@ impl SileroVadEngine {
         let provider_cstr = CString::new("cpu").unwrap();
 
         let (threshold, min_silence, min_speech, max_speech) = if mode == "command" {
-            (0.50f32, 0.65f32, 0.25f32, 11.0f32)
+            (0.32f32, 0.55f32, 0.18f32, 11.0f32)
         } else {
-            (0.56f32, 0.38f32, 0.24f32, 3.0f32)
+            (0.35f32, 0.32f32, 0.16f32, 3.2f32)
         };
 
         let cfg = SherpaOnnxVadModelConfig {
@@ -337,10 +344,10 @@ impl SileroVadEngine {
     }
 
     /// Feeds 16 kHz f32 audio into Silero VAD v5.
-    /// Returns `(currently_in_speech, completed_speech_segment)`.
-    pub(crate) fn push(&mut self, samples_16k: &[f32]) -> (bool, Option<Vec<f32>>) {
+    /// Returns `(currently_in_speech, completed_speech_segment_with_exact_sample_offset)`.
+    pub(crate) fn push(&mut self, samples_16k: &[f32]) -> (bool, Option<VadSegment>) {
         self.residual.extend_from_slice(samples_16k);
-        let mut completed: Option<Vec<f32>> = None;
+        let mut completed: Option<VadSegment> = None;
 
         unsafe {
             let accept: Result<Symbol<FnAcceptWaveform>, _> =
@@ -370,8 +377,11 @@ impl SileroVadEngine {
                         let seg = &*seg_ptr;
                         if !seg.samples.is_null() && seg.n > 0 {
                             let slice = std::slice::from_raw_parts(seg.samples, seg.n as usize);
-                            // Keep the latest completed utterance if multiple arrived
-                            completed = Some(slice.to_vec());
+                            completed = Some(VadSegment {
+                                start: seg.start.max(0) as usize,
+                                len: seg.n as usize,
+                                samples: slice.to_vec(),
+                            });
                         }
                         dseg(seg_ptr);
                     }
@@ -509,7 +519,7 @@ impl AudioPipeline {
 
         let (in_speech, maybe_seg) = vad.push(&processed);
         let seg_b64 = maybe_seg
-            .and_then(|s| normalize_speech_gentle(&s))
+            .and_then(|s| normalize_speech_gentle(&s.samples))
             .map(|norm| BASE64.encode(f32_to_pcm16_le(&norm)));
 
         VadChunkResult {
@@ -557,13 +567,13 @@ mod tests {
         let quiet = vec![0.005f32; 4800];
         assert!(normalize_speech_gentle(&quiet).is_none());
 
-        // Gentle normalization boosts quiet-but-valid speech by at most 2.4x
+        // Gentle normalization boosts quiet-but-valid USB mic speech by at most 8.0x
         let valid_speech: Vec<f32> = (0..4800)
             .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 16_000.0).sin() * 0.05)
             .collect();
         let norm = normalize_speech_gentle(&valid_speech).expect("should accept valid speech");
         let max_out = norm.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
-        assert!(max_out <= 0.05 * 2.41 && max_out > 0.09, "max_out={max_out}");
+        assert!(max_out <= 0.05 * 8.01 && max_out > 0.12, "max_out={max_out}");
     }
 
     #[test]

@@ -38,6 +38,8 @@ export class XiaoxiaoTtsPlayer {
   private analyser: AnalyserNode | null = null;
   private ampRafId = 0;
   private impulseBuffer: AudioBuffer | null = null;
+  // In-memory LRU-like cache (max 12 short replies) for 0ms wake greeting playback!
+  private audioCache = new Map<string, SpeechSynthesisResult>();
 
   constructor(callbacks: TtsPlayerCallbacks = {}) {
     this.callbacks = callbacks;
@@ -87,11 +89,32 @@ export class XiaoxiaoTtsPlayer {
     return buf;
   }
 
+  private async fetchWithCache(text: string, voiceOverride?: string): Promise<SpeechSynthesisResult> {
+    const cacheKey = `${voiceOverride ?? "default"}::${text}`;
+    const hit = this.audioCache.get(cacheKey);
+    if (hit) return hit;
+    const res = await window.tianji.synthesizeSpeech(text, voiceOverride);
+    if (text.length <= 60 && res.audioBase64) {
+      if (this.audioCache.size >= 12) {
+        const oldest = this.audioCache.keys().next().value;
+        if (oldest) this.audioCache.delete(oldest);
+      }
+      this.audioCache.set(cacheKey, res);
+    }
+    return res;
+  }
+
+  prewarm(text: string, voiceOverride?: string): void {
+    const cleaned = text.trim();
+    if (!cleaned) return;
+    void this.fetchWithCache(cleaned, voiceOverride).catch(() => {});
+  }
+
   async enqueue(text: string, voiceOverride?: string): Promise<void> {
     const cleaned = text.trim();
     if (!cleaned) return;
-    // Prefetch synthesis immediately in parallel so sentence N+1 is ready before sentence N ends!
-    const synthPromise = window.tianji.synthesizeSpeech(cleaned, voiceOverride);
+    // Prefetch synthesis immediately (0ms cache hit for repeated greetings!)
+    const synthPromise = this.fetchWithCache(cleaned, voiceOverride);
     this.queue.push({ text: cleaned, voiceOverride, synthPromise });
     if (!this.playing) {
       void this.drainQueue();

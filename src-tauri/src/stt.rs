@@ -207,6 +207,21 @@ pub fn normalize_zipformer_case(raw: &str) -> String {
     }
 }
 
+/// Append 1 lightweight diagnostic line per utterance to `%APPDATA%\TianJi\stt_trace.log` (auto-capped at 128 KB).
+fn append_stt_trace(mode: &str, engine: &str, ms: u64, raw: &str, clean: &str) {
+    use std::io::Write;
+    let path = tianji_data_dir().join("stt_trace.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 128 * 1024 {
+            let _ = std::fs::write(&path, "");
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = chrono::Local::now().format("%H:%M:%S%.3f");
+        let _ = writeln!(f, "[{ts}] mode={mode} engine={engine} ms={ms} raw={raw:?} clean={clean:?}");
+    }
+}
+
 /// Normalize common Vietnamese phonetic renderings of tech/media words output by local ASR.
 pub fn normalize_vn_tech_terms(raw: &str) -> String {
     let mut s = raw.to_string();
@@ -228,15 +243,22 @@ pub fn normalize_vn_tech_terms(raw: &str) -> String {
         ("đít co", "Discord"),
         ("vê ét cốt", "VS Code"),
         ("vi ét cốt", "VS Code"),
+        ("phây búc", "Facebook"),
+        ("gu gồ", "Google"),
+        ("tích tóc", "TikTok"),
+        ("tíc tóc", "TikTok"),
+        ("gia lô", "Zalo"),
+        ("nốt pát", "Notepad"),
+        ("rì mích", "remix"),
+        ("ri mích", "remix"),
+        ("mở ét", "mở Edge"),
+        ("tắt ét", "tắt Edge"),
     ];
     for (pat, repl) in REPLACEMENTS {
         let lower = s.to_lowercase();
-        if let Some(byte_idx) = lower.find(pat) {
-            // Preserve non-ASCII character boundary safety by rebuilding via regex
+        if lower.contains(pat) {
             if let Ok(rx) = regex::Regex::new(&format!("(?i){}", regex::escape(pat))) {
                 s = rx.replace_all(&s, *repl).to_string();
-            } else {
-                let _ = byte_idx;
             }
         }
     }
@@ -381,13 +403,19 @@ impl SttManager {
             .unwrap_or(false);
 
         let hw = crate::hardware::detect_hardware_profile();
+        let cuda_turbo_ok = is_whisper_cuda() && stt_dir().join("ggml-large-v3-turbo-q5_0.bin").exists();
         let (active_model, msg) = if cfg.stt_model == "auto" {
-            if zip_ok {
+            if cuda_turbo_ok && zip_ok {
+                (
+                    "auto:zipformer-wake+cuda-turbo-cmd".to_string(),
+                    format!("Tự động (Wake Zipformer 35ms + Lệnh CUDA Turbo Việt+Anh) · {}", hw.summary),
+                )
+            } else if zip_ok {
                 (
                     "auto:zipformer-vi".to_string(),
-                    format!("Tự động (Zipformer-30M-VI 6000h ~35ms, 0đ, chống ảo giác) · {}", hw.summary),
+                    format!("Tự động (Zipformer-30M-VI 6000h ~35ms, 0đ) · {}", hw.summary),
                 )
-            } else if is_whisper_cuda() && stt_dir().join("ggml-large-v3-turbo-q5_0.bin").exists() {
+            } else if cuda_turbo_ok {
                 (
                     "auto:cuda-turbo".to_string(),
                     format!("Tự động (CUDA Turbo + chống lặp) · {}", hw.summary),
@@ -815,19 +843,51 @@ impl SttManager {
 
         let wav = encode_pcm16_to_wav(&pcm_bytes, 16_000);
         let g_key = cfg.effective_gemini_key();
+        let stt_start = Instant::now();
 
         // 1. Explicit Gemini cloud STT (only if user chose gemini_flash)
         let use_gemini_explicit = mode == "command" && cfg.stt_model == "gemini_flash" && !g_key.is_empty();
         if use_gemini_explicit {
             if let Ok(raw) = Self::transcribe_gemini_flash(&wav, &g_key, wake_phrases).await {
+                let clean = sanitize_stt_text(&raw);
+                append_stt_trace(mode, "gemini-3.5-flash-lite", stt_start.elapsed().as_millis() as u64, &raw, &clean);
                 return Ok(LocalSttResult {
-                    text: sanitize_stt_text(&raw),
+                    text: clean,
                     engine: "gemini-3.5-flash-lite".into(),
                 });
             }
         }
 
-        // 2. PRIMARY: Vietnamese Zipformer-30M-RNNT-6000h (20–50ms, 0đ, ZERO hallucination, works on EVERY PC!)
+        // 2. HYBRID COMMAND MODE: When NVIDIA CUDA + Whisper Large-v3-Turbo are ready,
+        //    use Turbo for mixed Vietnamese+English commands (Zipformer's 2000-token vocab has 0 English words!),
+        //    while keeping Zipformer-30M-VI (~35ms) exclusively for crisp Vietnamese wake word detection!
+        let cuda_ready = is_whisper_cuda() && stt_dir().join("ggml-large-v3-turbo-q5_0.bin").exists();
+        if mode == "command" && (cfg.stt_model == "accurate_turbo" || (cfg.stt_model == "auto" && cuda_ready)) {
+            let (m_name, m_path) = resolve_model_file("accurate_turbo");
+            if m_path.exists() {
+                // Empty prompt prevents Whisper from hallucinating fake phrases!
+                match self.transcribe_whisper_http(wav.clone(), m_name, &m_path, "").await {
+                    Ok(raw) => {
+                        let clean = normalize_vn_tech_terms(&sanitize_stt_text(&raw));
+                        let eng = if cuda_ready {
+                            format!("whisper-cuda:{m_name}")
+                        } else {
+                            format!("whisper:{m_name}")
+                        };
+                        append_stt_trace(mode, &eng, stt_start.elapsed().as_millis() as u64, &raw, &clean);
+                        return Ok(LocalSttResult {
+                            text: clean,
+                            engine: eng,
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("[TianJi STT] Whisper turbo failed, falling back to Zipformer: {e}");
+                    }
+                }
+            }
+        }
+
+        // 3. Vietnamese Zipformer-30M-RNNT-6000h (~35ms, 0đ, ZERO hallucination, universal on EVERY CPU!)
         let prefer_zipformer = mode == "wake"
             || cfg.stt_model == "auto"
             || cfg.stt_model == "zipformer_vi"
@@ -836,6 +896,7 @@ impl SttManager {
             match self.transcribe_zipformer(&pcm_bytes).await {
                 Ok(raw) => {
                     let clean = normalize_vn_tech_terms(&sanitize_stt_text(&raw));
+                    append_stt_trace(mode, "zipformer-vi-6000h", stt_start.elapsed().as_millis() as u64, &raw, &clean);
                     return Ok(LocalSttResult {
                         text: clean,
                         engine: "zipformer-vi-6000h".into(),
@@ -843,31 +904,6 @@ impl SttManager {
                 }
                 Err(e) => {
                     eprintln!("[TianJi STT] Zipformer failed, falling back to Whisper: {e}");
-                }
-            }
-        }
-
-        // 3. Explicit Whisper Large-v3-Turbo (when user selected accurate_turbo) or fallback
-        let cuda_ready = is_whisper_cuda() && stt_dir().join("ggml-large-v3-turbo-q5_0.bin").exists();
-        if mode == "command" && cfg.stt_model == "accurate_turbo" {
-            let (m_name, m_path) = resolve_model_file("accurate_turbo");
-            if m_path.exists() {
-                // Empty prompt prevents Whisper from hallucinating fake phrases!
-                match self.transcribe_whisper_http(wav.clone(), m_name, &m_path, "").await {
-                    Ok(raw) => {
-                        let clean = normalize_vn_tech_terms(&sanitize_stt_text(&raw));
-                        return Ok(LocalSttResult {
-                            text: clean,
-                            engine: if cuda_ready {
-                                format!("whisper-cuda:{m_name}")
-                            } else {
-                                format!("whisper:{m_name}")
-                            },
-                        });
-                    }
-                    Err(e) => {
-                        eprintln!("[TianJi STT] Whisper turbo failed, falling back: {e}");
-                    }
                 }
             }
         }
@@ -887,9 +923,11 @@ impl SttManager {
             .transcribe_whisper_http(wav, model_name, &model_path, &prompt)
             .await?;
         let clean = normalize_vn_tech_terms(&sanitize_stt_text(&raw));
+        let eng = format!("whisper:{model_name}");
+        append_stt_trace(mode, &eng, stt_start.elapsed().as_millis() as u64, &raw, &clean);
         Ok(LocalSttResult {
             text: clean,
-            engine: format!("whisper:{model_name}"),
+            engine: eng,
         })
     }
 

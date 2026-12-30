@@ -1,4 +1,4 @@
-use crate::audio_dsp::{f32_to_pcm16_le, normalize_speech_gentle, RnnoiseStream, SileroVadEngine};
+use crate::audio_dsp::{f32_to_pcm16_le, normalize_speech_gentle, SileroVadEngine};
 use crate::config::StoredConfig;
 use crate::db::Database;
 use crate::media_session;
@@ -17,8 +17,30 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 const TARGET_RATE: f32 = 16_000.0;
-const RAW_RING_MAX_SAMPLES: usize = 16_000 * 14; // 14s clean continuous ASR buffer @ 16 kHz
-const CLEAN_PRE_ROLL_SAMPLES: usize = 3_200; // 200 ms clean pre-roll
+const RAW_RING_MAX_SAMPLES: usize = 16_000 * 16; // 16s clean continuous ASR buffer @ 16 kHz
+const CLEAN_PRE_ROLL_SAMPLES: usize = 3_200; // 200 ms BEFORE speech onset
+const CLEAN_POST_ROLL_SAMPLES: usize = 1_600; // 100 ms AFTER speech end
+
+/// Sample-accurate speech slicer using Silero VAD's exact `seg.start` & `seg.len` offsets.
+/// Fixes the catastrophic bug where trailing silence pushed into `raw_ring` chopped off speech onset!
+pub(crate) fn slice_exact_speech(
+    raw_ring: &VecDeque<f32>,
+    total_samples: usize,
+    seg_start: usize,
+    seg_len: usize,
+    pre_roll: usize,
+    post_roll: usize,
+) -> Vec<f32> {
+    let ring_base = total_samples.saturating_sub(raw_ring.len());
+    let abs_start = seg_start.saturating_sub(pre_roll).max(ring_base);
+    let abs_end = seg_start.saturating_add(seg_len).saturating_add(post_roll).min(total_samples);
+    if abs_end <= abs_start {
+        return Vec::new();
+    }
+    let rel_start = abs_start - ring_base;
+    let count = (abs_end - abs_start).min(raw_ring.len().saturating_sub(rel_start));
+    raw_ring.iter().skip(rel_start).take(count).copied().collect()
+}
 
 /// Clean downsampler to 16 kHz.
 /// Uses exact 3:1 FIR Hann `[0.25, 0.5, 0.25]` decimation for 48 kHz (zero jitter),
@@ -402,11 +424,11 @@ impl NativeAudioController {
             let mut prev_sample = 0.0f32;
             let mut dec_buf: Vec<f32> = Vec::with_capacity(4800);
 
-            let mut rnnoise = RnnoiseStream::new();
             let mut vad_mode = "wake".to_string();
             let mut vad = SileroVadEngine::load(&vad_mode).ok();
-            // Continuous clean ASR ring buffer (NEVER distorted by RNNoise, NEVER frozen!)
+            // Continuous clean ASR ring buffer (NEVER distorted by RNNoise, NEVER chopped!)
             let mut raw_ring: VecDeque<f32> = VecDeque::with_capacity(RAW_RING_MAX_SAMPLES + 1024);
+            let mut vad_total_samples: usize = 0;
             let mut ptt_buf: Vec<f32> = Vec::new();
             let mut last_amp_emit = Instant::now();
             let mut last_media_check = Instant::now() - Duration::from_secs(5);
@@ -420,11 +442,11 @@ impl NativeAudioController {
                 };
 
                 // Check current state
-                let (mode, neural_filter, muted_by_tts, flush_ptt) = {
+                let (mode, _neural_filter, muted_by_tts, flush_ptt) = {
                     if let Ok(mut g) = ctrl_w.lock() {
                         let tail_active = g
                             .tts_ended_at
-                            .map(|t| t.elapsed() < Duration::from_millis(500))
+                            .map(|t| t.elapsed() < Duration::from_millis(240))
                             .unwrap_or(false);
                         let flush = g.flush_ptt;
                         g.flush_ptt = false;
@@ -459,6 +481,7 @@ impl NativeAudioController {
                     }
                     raw_ring.clear();
                     dec_buf.clear();
+                    vad_total_samples = 0;
                     continue;
                 }
 
@@ -472,6 +495,8 @@ impl NativeAudioController {
                         v.clear();
                     }
                     raw_ring.clear();
+                    dec_buf.clear();
+                    vad_total_samples = 0;
                 }
 
                 // 1. Clean downsample to 16 kHz (exact 3:1 FIR Hann for 48 kHz!)
@@ -495,23 +520,29 @@ impl NativeAudioController {
                     }
                     raw_ring.push_back(x);
                 }
+                vad_total_samples += raw_16k.len();
 
-                // 2. Run RNNoise ONLY for Silero VAD gating (never distort Vietnamese ASR audio!)
-                let vad_input = if neural_filter {
-                    let (denoised, _vad_prob) = rnnoise.process_16k(&raw_16k);
-                    if denoised.is_empty() {
-                        continue;
-                    }
-                    denoised
+                // 2. Smooth USB-Mic AGC pre-amp ONLY for Silero VAD gating!
+                //    Quiet USB mics get boosted up to 5× so desk-distance speech ALWAYS triggers Silero VAD v5;
+                //    pure silence stays silent; ASR still receives the untouched clean raw_16k waveform!
+                let chunk_rms = {
+                    let sq: f64 = raw_16k.iter().map(|&x| (x as f64) * (x as f64)).sum();
+                    (sq / raw_16k.len() as f64).sqrt() as f32
+                };
+                let vad_gain = if chunk_rms > 0.0012 && chunk_rms < 0.06 {
+                    (0.06 / chunk_rms).min(5.0)
+                } else {
+                    1.0
+                };
+                let vad_input: Vec<f32> = if vad_gain > 1.05 {
+                    raw_16k.iter().map(|&x| (x * vad_gain).clamp(-1.0, 1.0)).collect()
                 } else {
                     raw_16k.clone()
                 };
 
                 // 3. Emit amplitude at ~15 Hz for 3D Armillary Orb / Avatar
                 if last_amp_emit.elapsed() >= Duration::from_millis(65) {
-                    let sq: f64 = raw_16k.iter().map(|&x| (x as f64) * (x as f64)).sum();
-                    let rms = (sq / raw_16k.len() as f64).sqrt() as f32;
-                    let _ = app.emit("audio:amplitude", (rms * 9.0).min(1.0));
+                    let _ = app.emit("audio:amplitude", (chunk_rms * vad_gain * 7.5).min(1.0));
                     last_amp_emit = Instant::now();
                 }
 
@@ -533,30 +564,36 @@ impl NativeAudioController {
                     continue;
                 }
 
-                // 4. Silero VAD v5 segmentation on denoised stream, slicing clean audio from raw_ring!
+                // 4. Silero VAD v5 segmentation with EXACT sample offset slicing from raw_ring!
                 let Some(ref mut vad_eng) = vad else {
                     continue;
                 };
                 let (_in_speech, maybe_seg) = vad_eng.push(&vad_input);
 
                 if let Some(seg) = maybe_seg {
-                    let take_len = (seg.len() + CLEAN_PRE_ROLL_SAMPLES).min(raw_ring.len());
-                    let start_idx = raw_ring.len() - take_len;
-                    let clean_slice: Vec<f32> = raw_ring.iter().skip(start_idx).copied().collect();
+                    let exact_slice = slice_exact_speech(
+                        &raw_ring,
+                        vad_total_samples,
+                        seg.start,
+                        seg.len,
+                        CLEAN_PRE_ROLL_SAMPLES,
+                        CLEAN_POST_ROLL_SAMPLES,
+                    );
+                    let clean_slice = if exact_slice.len() >= 2_400 {
+                        exact_slice
+                    } else {
+                        seg.samples
+                    };
 
                     // Anti-loopback guard: when speakers are playing YouTube/music, reject weak bleed
                     let seg_rms = {
                         let sq: f64 = clean_slice.iter().map(|&x| (x as f64) * (x as f64)).sum();
                         (sq / clean_slice.len().max(1) as f64).sqrt() as f32
                     };
-                    let min_len = if mode == "command" {
-                        if media_playing_cached { 7_200 } else { 5_600 }
-                    } else {
-                        4_200
-                    };
-                    let min_rms = if media_playing_cached { 0.032 } else { 0.014 };
+                    let min_len = if mode == "command" { 4_000 } else { 3_000 };
+                    let min_rms = if media_playing_cached { 0.014 } else { 0.0035 };
 
-                    if seg.len() >= min_len && seg_rms >= min_rms && !stt_busy.load(Ordering::SeqCst) {
+                    if seg.len >= min_len && seg_rms >= min_rms && !stt_busy.load(Ordering::SeqCst) {
                         dispatch_stt(
                             app.clone(),
                             mode.clone(),
@@ -629,6 +666,29 @@ fn dispatch_stt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_slice_exact_speech_preserves_onset_after_trailing_silence() {
+        // 0.5s silence (0.0) + 0.8s speech (0.5) + 0.65s trailing silence (0.0)
+        let mut ring = VecDeque::new();
+        for _ in 0..8_000 {
+            ring.push_back(0.0);
+        }
+        for _ in 0..12_800 {
+            ring.push_back(0.5);
+        }
+        for _ in 0..10_400 {
+            ring.push_back(0.0);
+        }
+        let total = ring.len(); // 31_200
+        let sliced = slice_exact_speech(&ring, total, 8_000, 12_800, 3_200, 1_600);
+        assert_eq!(sliced.len(), 3_200 + 12_800 + 1_600);
+        // Verify pre-roll silence, FULL speech onset & end, and short post-roll are intact!
+        assert_eq!(sliced[3_199], 0.0);
+        assert_eq!(sliced[3_200], 0.5);
+        assert_eq!(sliced[3_200 + 12_799], 0.5);
+        assert_eq!(sliced[3_200 + 12_800], 0.0);
+    }
 
     #[test]
     fn test_downsample_48k_to_16k_exact_ratio() {

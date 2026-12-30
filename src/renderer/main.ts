@@ -1750,6 +1750,14 @@ window.tianji.onTelemetryUpdated((summary) => {
   const cfg = await window.tianji.getConfig();
   applyConfigToUi(cfg);
   setAssistantState("dormant");
+  // Pre-warm Xiaoxiao greeting once so wake replies in 0ms!
+  if (isEdgeVoiceId(cfg.voice)) {
+    const warmText =
+      cfg.voiceStyle === "guofeng_zh"
+        ? "天机系统已就绪，请主人吩咐。"
+        : cfg.readyGreeting;
+    ttsPlayer.prewarm(warmText, cfg.voice);
+  }
   if (!cfg.hasApiKey && cfg.llmProvider === "gemini" && !cfg.startHidden) {
     showDrawer();
   }
