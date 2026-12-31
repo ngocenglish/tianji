@@ -1,9 +1,115 @@
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+const DPAPI_PREFIX: &str = "dpapi:";
+
+#[cfg(windows)]
+fn encrypt_secret(plain: &str) -> Result<String, String> {
+    let trimmed = plain.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.starts_with(DPAPI_PREFIX) {
+        return Ok(trimmed.to_string());
+    }
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let mut input_bytes = trimmed.as_bytes().to_vec();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: input_bytes.len() as u32,
+        pbData: input_bytes.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    let res = unsafe {
+        CryptProtectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    match res {
+        Ok(()) if !out_blob.pbData.is_null() && out_blob.cbData > 0 => {
+            let cipher = unsafe {
+                std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize)
+            };
+            let encoded = format!("{DPAPI_PREFIX}{}", BASE64.encode(cipher));
+            unsafe {
+                let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
+            }
+            Ok(encoded)
+        }
+        Ok(()) => Err("DPAPI CryptProtectData returned empty buffer".into()),
+        Err(e) => Err(format!("DPAPI CryptProtectData failed: {e}")),
+    }
+}
+
+#[cfg(not(windows))]
+fn encrypt_secret(plain: &str) -> Result<String, String> {
+    Ok(plain.trim().to_string())
+}
+
+#[cfg(windows)]
+fn decrypt_secret(stored: &str) -> String {
+    let trimmed = stored.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Some(b64) = trimmed.strip_prefix(DPAPI_PREFIX) else {
+        // Legacy plaintext value
+        return trimmed.to_string();
+    };
+    let Ok(mut cipher_bytes) = BASE64.decode(b64) else {
+        return String::new();
+    };
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: cipher_bytes.len() as u32,
+        pbData: cipher_bytes.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok.is_ok() && !out_blob.pbData.is_null() && out_blob.cbData > 0 {
+        let plain = unsafe {
+            std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize)
+        };
+        let decoded = String::from_utf8_lossy(plain).to_string();
+        unsafe {
+            let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
+        }
+        return decoded;
+    }
+    String::new()
+}
+
+#[cfg(not(windows))]
+fn decrypt_secret(stored: &str) -> String {
+    stored.trim().to_string()
+}
+
 pub const DEFAULT_VOICE: &str = "zh-CN-XiaoxiaoNeural";
-pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash";
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-5";
 pub const DEFAULT_LOCAL_MODEL: &str = "qwen2.5:3b";
@@ -162,7 +268,7 @@ impl Default for StoredConfig {
             local_supports_vision: false,
             skydive_mode: "auto".to_string(),
             local_vision_model: DEFAULT_LOCAL_VISION_MODEL.to_string(),
-            stt_model: "auto".to_string(),
+            stt_model: "tinyasr_vi".to_string(),
             mic_device_id: String::new(),
             neural_audio_filter: true,
             avatar_mode: "maiden_25d".to_string(),
@@ -427,7 +533,13 @@ impl StoredConfig {
         if let Some(v) = u.stt_model {
             if matches!(
                 v.as_str(),
-                "auto" | "zipformer_vi" | "fast_small" | "accurate_turbo" | "phowhisper" | "gemini_flash"
+                "auto"
+                    | "tinyasr_vi"
+                    | "zipformer_vi"
+                    | "fast_small"
+                    | "accurate_turbo"
+                    | "phowhisper"
+                    | "gemini_flash"
             ) {
                 self.stt_model = v;
             }
@@ -568,9 +680,21 @@ pub fn load_config() -> StoredConfig {
         return StoredConfig::default();
     };
     let mut cfg: StoredConfig = serde_json::from_str(&raw).unwrap_or_default();
+    let had_plaintext = [!cfg.api_key.trim().is_empty() && !cfg.api_key.trim().starts_with(DPAPI_PREFIX),
+        !cfg.openai_api_key.trim().is_empty() && !cfg.openai_api_key.trim().starts_with(DPAPI_PREFIX),
+        !cfg.anthropic_api_key.trim().is_empty() && !cfg.anthropic_api_key.trim().starts_with(DPAPI_PREFIX)]
+        .into_iter()
+        .any(|b| b);
+
+    cfg.api_key = decrypt_secret(&cfg.api_key);
+    cfg.openai_api_key = decrypt_secret(&cfg.openai_api_key);
+    cfg.anthropic_api_key = decrypt_secret(&cfg.anthropic_api_key);
     cfg.voice = sanitize_female_voice(&cfg.voice);
     if cfg.wake_phrases.is_empty() {
         cfg.wake_phrases = default_wake_phrases();
+    }
+    if had_plaintext {
+        let _ = save_config(&cfg);
     }
     cfg
 }
@@ -580,8 +704,11 @@ pub fn save_config(cfg: &StoredConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Cannot create config dir: {e}"))?;
     }
-    // Preserve any unknown fields from existing file if possible
-    let json = serde_json::to_string_pretty(cfg)
+    let mut sealed = cfg.clone();
+    sealed.api_key = encrypt_secret(&cfg.api_key)?;
+    sealed.openai_api_key = encrypt_secret(&cfg.openai_api_key)?;
+    sealed.anthropic_api_key = encrypt_secret(&cfg.anthropic_api_key)?;
+    let json = serde_json::to_string_pretty(&sealed)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
     fs::write(&path, json).map_err(|e| format!("Failed to write config: {e}"))
 }
@@ -601,5 +728,17 @@ mod tests {
             DEFAULT_VOICE
         );
         assert_eq!(sanitize_female_voice("Leda"), "Leda");
+    }
+
+    #[test]
+    fn test_dpapi_secret_roundtrip_and_legacy_plaintext() {
+        assert_eq!(encrypt_secret("").unwrap(), "");
+        assert_eq!(decrypt_secret(""), "");
+        assert_eq!(decrypt_secret("legacy-plain-key"), "legacy-plain-key");
+
+        let enc = encrypt_secret("AIzaSyTestSecretKey12345").unwrap();
+        #[cfg(windows)]
+        assert!(enc.starts_with(DPAPI_PREFIX));
+        assert_eq!(decrypt_secret(&enc), "AIzaSyTestSecretKey12345");
     }
 }

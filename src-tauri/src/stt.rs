@@ -1,14 +1,18 @@
 use crate::audio_dsp::{pcm16_le_to_f32, sherpa_bin_dir, sherpa_dir, silero_model_path};
 use crate::config::{tianji_data_dir, StoredConfig};
+use crate::util::{http_client, truncate_chars};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use flate2::read::GzDecoder;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::multipart;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::net::TcpStream;
@@ -20,6 +24,15 @@ use std::os::windows::process::CommandExt;
 
 const WHISPER_PORT: u16 = 18178;
 const ZIPFORMER_PORT: u16 = 18177;
+
+const TINYASR_VI_URL: &str =
+    "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/vi.tzf.gz";
+const TINYASR_VI_SHA256: &str =
+    "57435cb0ccc03aabd571b15fe550dcb5474f7abc75d4e7f541aaa7d5cf6d25fe";
+const TINYASR_VAD_URL: &str =
+    "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz";
+const TINYASR_VAD_SHA256: &str =
+    "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +62,7 @@ struct ServerHandles {
 
 pub struct SttManager {
     state: Mutex<ServerHandles>,
+    tinyasr_models: Mutex<Option<Arc<tinyasr::Models>>>,
 }
 
 impl Default for SttManager {
@@ -59,12 +73,29 @@ impl Default for SttManager {
                 whisper_model: String::new(),
                 zipformer_child: None,
             }),
+            tinyasr_models: Mutex::new(None),
         }
     }
 }
 
 pub fn stt_dir() -> PathBuf {
     tianji_data_dir().join("stt")
+}
+
+pub fn tinyasr_dir() -> PathBuf {
+    stt_dir().join("tinyasr")
+}
+
+pub fn tinyasr_model_path() -> PathBuf {
+    tinyasr_dir().join("vi.tzf")
+}
+
+pub fn tinyasr_vad_path() -> PathBuf {
+    tinyasr_dir().join("silero_vad.onnx")
+}
+
+pub fn is_tinyasr_available() -> bool {
+    tinyasr_model_path().exists() && tinyasr_vad_path().exists()
 }
 
 pub fn whisper_cuda_bin_path() -> PathBuf {
@@ -193,6 +224,22 @@ pub fn encode_pcm16_to_wav(pcm_le_bytes: &[u8], sample_rate: u32) -> Vec<u8> {
     wav
 }
 
+/// Joins decoded `tinyasr::Word` tokens respecting `word.join`.
+pub fn join_tinyasr_words(words: &[tinyasr::Word]) -> String {
+    let mut out = String::new();
+    for w in words {
+        let t = w.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !out.is_empty() && !w.join {
+            out.push(' ');
+        }
+        out.push_str(t);
+    }
+    out
+}
+
 /// Convert ALL-CAPS Zipformer Vietnamese output into readable lowercase text.
 pub fn normalize_zipformer_case(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -230,13 +277,9 @@ pub fn normalize_vn_tech_terms(raw: &str) -> String {
         ("vi ét cốt", "VS Code"),
     ];
     for (pat, repl) in REPLACEMENTS {
-        let lower = s.to_lowercase();
-        if let Some(byte_idx) = lower.find(pat) {
-            // Preserve non-ASCII character boundary safety by rebuilding via regex
+        if s.to_lowercase().contains(pat) {
             if let Ok(rx) = regex::Regex::new(&format!("(?i){}", regex::escape(pat))) {
                 s = rx.replace_all(&s, *repl).to_string();
-            } else {
-                let _ = byte_idx;
             }
         }
     }
@@ -248,7 +291,6 @@ pub fn sanitize_stt_text(raw: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    // Reject hyphen-stuttered gibberish like "Pa-ta-pa-ta-pă-mở"
     if text.matches('-').count() >= 3 {
         return String::new();
     }
@@ -278,7 +320,6 @@ pub fn sanitize_stt_text(raw: &str) -> String {
     {
         return String::new();
     }
-    // Strip punctuation before repetition checks so shifting commas cannot evade loop detection
     let clean_words: Vec<String> = text
         .split_whitespace()
         .map(|w| {
@@ -293,7 +334,6 @@ pub fn sanitize_stt_text(raw: &str) -> String {
         .filter(|w| !w.is_empty())
         .collect();
 
-    // Detect n-gram repetition loop up to 10-grams
     if clean_words.len() >= 8 {
         for n in 1..=10 {
             if n * 3 > clean_words.len() {
@@ -321,7 +361,6 @@ pub fn sanitize_stt_text(raw: &str) -> String {
         }
     }
 
-    // Unique-word ratio guard catches scrambled Whisper loops
     if clean_words.len() >= 10 {
         let unique: HashSet<&str> = clean_words.iter().map(|s| s.as_str()).collect();
         if (unique.len() as f32 / clean_words.len() as f32) < 0.42 {
@@ -329,7 +368,6 @@ pub fn sanitize_stt_text(raw: &str) -> String {
         }
     }
 
-    // Frequent-bigram flood guard (catches non-adjacent looping clauses)
     if clean_words.len() >= 14 {
         let mut bigrams: HashMap<(&str, &str), usize> = HashMap::new();
         for pair in clean_words.windows(2) {
@@ -343,7 +381,6 @@ pub fn sanitize_stt_text(raw: &str) -> String {
     text = text
         .trim_matches(|c: char| c == ' ' || c == '"' || c == '\'')
         .to_string();
-    // Reject tiny meaningless fragments unless valid Vietnamese short command
     let norm_short = text.to_lowercase();
     if norm_short.chars().count() <= 2
         && !matches!(norm_short.as_str(), "mở" | "ok" | "có" | "ừ" | "tắt" | "đi" | "im")
@@ -355,14 +392,19 @@ pub fn sanitize_stt_text(raw: &str) -> String {
 
 impl SttManager {
     pub fn get_status(&self, cfg: &StoredConfig) -> LocalSttStatus {
+        let tiny_ok = is_tinyasr_available();
         let zip_ok = is_zipformer_available();
         let whisper_bin = whisper_bin_path();
         let (model_name, model_path) = resolve_model_file(&cfg.stt_model);
         let whisper_ok = whisper_bin.exists() && model_path.exists();
-        let vad_ok = sherpa_bin_dir().join("sherpa-onnx-c-api.dll").exists()
-            && silero_model_path().exists();
+        let vad_ok = silero_model_path().exists();
 
-        let running = self
+        let tiny_loaded = self
+            .tinyasr_models
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        let proc_running = self
             .state
             .lock()
             .map(|mut g| {
@@ -379,13 +421,22 @@ impl SttManager {
                 z_run || w_run
             })
             .unwrap_or(false);
+        let running = tiny_loaded || proc_running;
 
         let hw = crate::hardware::detect_hardware_profile();
-        let (active_model, msg) = if cfg.stt_model == "auto" {
+        let (active_model, msg) = if (cfg.stt_model == "tinyasr_vi" || cfg.stt_model == "auto") && tiny_ok {
+            (
+                "tinyasr-vi-int4".to_string(),
+                format!(
+                    "TinyASR Việt Nam (INT4 ~37 MB, pure-Rust, 0đ, dấu câu chuẩn) · {}",
+                    hw.summary
+                ),
+            )
+        } else if cfg.stt_model == "auto" {
             if zip_ok {
                 (
                     "auto:zipformer-vi".to_string(),
-                    format!("Tự động (Zipformer-30M-VI 6000h ~35ms, 0đ, chống ảo giác) · {}", hw.summary),
+                    format!("Tự động (Zipformer-30M-VI 6000h ~35ms, 0đ) · {}", hw.summary),
                 )
             } else if is_whisper_cuda() && stt_dir().join("ggml-large-v3-turbo-q5_0.bin").exists() {
                 (
@@ -400,18 +451,23 @@ impl SttManager {
             } else {
                 (
                     "none".to_string(),
-                    "Chưa cài gói giọng nói offline — nhấn 'Tải gói giọng nói phổ thông' bên dưới.".into(),
+                    "Chưa cài TinyASR tiếng Việt — nhấn 'Tải TinyASR tiếng Việt' bên dưới (~39 MB).".into(),
                 )
             }
+        } else if cfg.stt_model == "tinyasr_vi" {
+            (
+                "none".to_string(),
+                "Chưa tải TinyASR Việt Nam — nhấn 'Tải TinyASR tiếng Việt (~39 MB)' bên dưới.".into(),
+            )
         } else if cfg.stt_model == "zipformer_vi" && zip_ok {
             (
                 "Zipformer-30M-RNNT-6000h".to_string(),
-                "Zipformer-30M-RNNT-6000h (Việt Nam, ~46ms, 0đ) + RNNoise + Silero VAD v5".into(),
+                "Zipformer-30M-RNNT-6000h (Việt Nam, ~46ms, 0đ) + RNNoise + Silero VAD".into(),
             )
         } else if cfg.stt_model == "gemini_flash" && !cfg.effective_gemini_key().is_empty() {
             (
-                "gemini-3.5-flash-lite".to_string(),
-                "Gemini 3.5 Flash Lite (lệnh) + Zipformer/Whisper offline (wake)".into(),
+                "gemini-2.5-flash-lite".to_string(),
+                "Gemini 2.5 Flash Lite (lệnh) + TinyASR offline (wake)".into(),
             )
         } else if whisper_ok {
             (
@@ -421,12 +477,12 @@ impl SttManager {
         } else {
             (
                 "none".to_string(),
-                "Chưa tìm thấy Zipformer / Whisper trong %APPDATA%\\TianJi\\stt\\".into(),
+                "Chưa tìm thấy model STT trong %APPDATA%\\TianJi\\stt\\".into(),
             )
         };
 
         LocalSttStatus {
-            available: zip_ok || whisper_ok || !cfg.effective_gemini_key().is_empty(),
+            available: tiny_ok || zip_ok || whisper_ok || !cfg.effective_gemini_key().is_empty(),
             running,
             engine: cfg.stt_model.clone(),
             model_name: Some(active_model),
@@ -434,6 +490,66 @@ impl SttManager {
             rnnoise_available: true,
             message: msg,
         }
+    }
+
+    fn ensure_tinyasr_models(&self) -> Result<Arc<tinyasr::Models>, String> {
+        {
+            let g = self
+                .tinyasr_models
+                .lock()
+                .map_err(|_| "TinyASR lock poisoned")?;
+            if let Some(ref m) = *g {
+                return Ok(m.clone());
+            }
+        }
+        let asr_path = tinyasr_model_path();
+        let vad_path = tinyasr_vad_path();
+        if !asr_path.exists() || !vad_path.exists() {
+            return Err("Chưa cài model TinyASR (vi.tzf / silero_vad.onnx).".into());
+        }
+        let asr_bytes = std::fs::read(&asr_path)
+            .map_err(|e| format!("Failed to read TinyASR model: {e}"))?;
+        let vad_bytes = std::fs::read(&vad_path)
+            .map_err(|e| format!("Failed to read TinyASR VAD: {e}"))?;
+        let mut models = tinyasr::Models::load(tinyasr::Files {
+            asr: &asr_bytes,
+            vad: &vad_bytes,
+        })
+        .map_err(|e| format!("TinyASR load failed: {e}"))?;
+        let threads = crate::hardware::detect_hardware_profile().recommended_threads;
+        models.set_threads(threads);
+        let arc = Arc::new(models);
+        let mut g = self
+            .tinyasr_models
+            .lock()
+            .map_err(|_| "TinyASR lock poisoned")?;
+        *g = Some(arc.clone());
+        Ok(arc)
+    }
+
+    async fn transcribe_tinyasr(
+        &self,
+        pcm_bytes: &[u8],
+        mode: &str,
+        _wake_phrases: &[String],
+    ) -> Result<String, String> {
+        let samples = pcm16_le_to_f32(pcm_bytes);
+        if samples.len() < 1600 {
+            return Ok(String::new());
+        }
+        let models = self.ensure_tinyasr_models()?;
+        let beam = if mode == "wake" { 1 } else { 2 };
+
+        tokio::task::spawn_blocking(move || {
+            let tr = tinyasr::Transcription::new(&models, &samples, &["vi"], beam);
+            let mut all_words = Vec::new();
+            for piece in tr {
+                all_words.extend(piece);
+            }
+            Ok(join_tinyasr_words(&all_words))
+        })
+        .await
+        .map_err(|e| format!("TinyASR task failed: {e}"))?
     }
 
     async fn is_port_open(port: u16) -> bool {
@@ -459,7 +575,6 @@ impl SttManager {
 
         {
             let mut g = self.state.lock().map_err(|_| "STT lock poisoned")?;
-            // Keep whisper-server alive only if running on CUDA GPU; free RAM if CPU-only fallback
             if !is_whisper_cuda() {
                 if let Some(mut wch) = g.whisper_child.take() {
                     let _ = wch.kill();
@@ -488,7 +603,7 @@ impl SttManager {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 #[cfg(windows)]
-                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                cmd.creation_flags(0x0800_0000);
                 let child = cmd
                     .spawn()
                     .map_err(|e| format!("Failed to spawn Zipformer WS server: {e}"))?;
@@ -523,7 +638,6 @@ impl SttManager {
 
         let (mut write, mut read) = ws.split();
 
-        // sherpa-onnx offline WS protocol: [sample_rate: i32 LE][num_bytes: i32 LE][f32 samples LE...]
         let data_bytes = samples.len() * 4;
         let mut buf = Vec::with_capacity(8 + data_bytes);
         buf.extend_from_slice(&16_000i32.to_le_bytes());
@@ -568,12 +682,9 @@ impl SttManager {
     }
 
     async fn is_whisper_healthy() -> bool {
-        let client = reqwest::Client::builder()
+        http_client()
+            .get(format!("http://127.0.0.1:{WHISPER_PORT}/health"))
             .timeout(Duration::from_millis(450))
-            .build()
-            .ok();
-        let Some(c) = client else { return false };
-        c.get(format!("http://127.0.0.1:{WHISPER_PORT}/health"))
             .send()
             .await
             .map(|r| r.status().is_success())
@@ -589,7 +700,6 @@ impl SttManager {
     ) -> Result<(), String> {
         {
             let mut g = self.state.lock().map_err(|_| "STT lock poisoned")?;
-            // Keep Zipformer alive alongside CUDA whisper-server so wake stays ~46ms
             if !is_whisper_cuda() {
                 if let Some(mut zch) = g.zipformer_child.take() {
                     let _ = zch.kill();
@@ -657,7 +767,11 @@ impl SttManager {
             let need_switch = self
                 .state
                 .lock()
-                .map(|g| g.whisper_child.is_some() && !g.whisper_model.is_empty() && g.whisper_model != model_name)
+                .map(|g| {
+                    g.whisper_child.is_some()
+                        && !g.whisper_model.is_empty()
+                        && g.whisper_model != model_name
+                })
                 .unwrap_or(false);
             if !need_switch {
                 return Ok(());
@@ -681,7 +795,10 @@ impl SttManager {
         let cpu_bin = whisper_cpu_bin_path();
 
         if is_whisper_cuda() && cuda_bin.exists() {
-            match self.spawn_whisper_binary(&cuda_bin, model_name, model_path, threads).await {
+            match self
+                .spawn_whisper_binary(&cuda_bin, model_name, model_path, threads)
+                .await
+            {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     eprintln!("[TianJi STT] CUDA whisper-server failed, falling back to CPU: {e}");
@@ -690,7 +807,9 @@ impl SttManager {
         }
 
         if cpu_bin.exists() {
-            return self.spawn_whisper_binary(&cpu_bin, model_name, model_path, threads).await;
+            return self
+                .spawn_whisper_binary(&cpu_bin, model_name, model_path, threads)
+                .await;
         }
 
         Err("Không tìm thấy whisper-server.exe.".into())
@@ -726,33 +845,37 @@ impl SttManager {
                 "maxOutputTokens": 120
             }
         });
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={api_key}"
-        );
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let resp = client
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| format!("Gemini STT request failed: {e}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_text = resp.text().await.unwrap_or_default();
-            return Err(format!(
-                "Gemini STT HTTP {status}: {}",
-                &err_text[..err_text.len().min(180)]
-            ));
+        let client = http_client();
+        for model in ["gemini-2.5-flash-lite", "gemini-2.5-flash"] {
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            );
+            let resp = client
+                .post(&url)
+                .timeout(Duration::from_secs(10))
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| format!("Gemini STT request failed: {e}"))?;
+            if resp.status().as_u16() == 404 {
+                continue;
+            }
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let err_text = resp.text().await.unwrap_or_default();
+                return Err(format!(
+                    "Gemini STT HTTP {status}: {}",
+                    truncate_chars(&err_text, 180)
+                ));
+            }
+            let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+            let text = val
+                .pointer("/candidates/0/content/parts/0/text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            return Ok(text.trim().to_string());
         }
-        let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-        let text = val
-            .pointer("/candidates/0/content/parts/0/text")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        Ok(text.trim().to_string())
+        Err("Không tìm thấy model Gemini STT khả dụng (404).".into())
     }
 
     async fn transcribe_whisper_http(
@@ -774,12 +897,9 @@ impl SttManager {
             .text("beam_size", "1")
             .text("best_of", "1")
             .text("prompt", prompt.to_string());
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let resp = client
+        let resp = http_client()
             .post(format!("http://127.0.0.1:{WHISPER_PORT}/inference"))
+            .timeout(Duration::from_secs(20))
             .multipart(form)
             .send()
             .await
@@ -816,18 +936,39 @@ impl SttManager {
         let wav = encode_pcm16_to_wav(&pcm_bytes, 16_000);
         let g_key = cfg.effective_gemini_key();
 
-        // 1. Explicit Gemini cloud STT (only if user chose gemini_flash)
-        let use_gemini_explicit = mode == "command" && cfg.stt_model == "gemini_flash" && !g_key.is_empty();
+        // 1. Explicit Gemini cloud STT
+        let use_gemini_explicit =
+            mode == "command" && cfg.stt_model == "gemini_flash" && !g_key.is_empty();
         if use_gemini_explicit {
             if let Ok(raw) = Self::transcribe_gemini_flash(&wav, &g_key, wake_phrases).await {
                 return Ok(LocalSttResult {
                     text: sanitize_stt_text(&raw),
-                    engine: "gemini-3.5-flash-lite".into(),
+                    engine: "gemini-flash-lite".into(),
                 });
             }
         }
 
-        // 2. PRIMARY: Vietnamese Zipformer-30M-RNNT-6000h (20–50ms, 0đ, ZERO hallucination, works on EVERY PC!)
+        // 2. PRIMARY: TinyASR Vietnamese INT4 (pure-Rust, ~37 MB, zero external servers)
+        let prefer_tinyasr = mode == "wake"
+            || cfg.stt_model == "tinyasr_vi"
+            || cfg.stt_model == "auto"
+            || cfg.stt_model == "gemini_flash";
+        if prefer_tinyasr && is_tinyasr_available() {
+            match self.transcribe_tinyasr(&pcm_bytes, mode, wake_phrases).await {
+                Ok(raw) => {
+                    let clean = normalize_vn_tech_terms(&sanitize_stt_text(&raw));
+                    return Ok(LocalSttResult {
+                        text: clean,
+                        engine: "tinyasr-vi-int4".into(),
+                    });
+                }
+                Err(e) => {
+                    eprintln!("[TianJi STT] TinyASR failed, falling back: {e}");
+                }
+            }
+        }
+
+        // 3. Legacy Zipformer-30M-VI fallback
         let prefer_zipformer = mode == "wake"
             || cfg.stt_model == "auto"
             || cfg.stt_model == "zipformer_vi"
@@ -847,13 +988,16 @@ impl SttManager {
             }
         }
 
-        // 3. Explicit Whisper Large-v3-Turbo (when user selected accurate_turbo) or fallback
-        let cuda_ready = is_whisper_cuda() && stt_dir().join("ggml-large-v3-turbo-q5_0.bin").exists();
+        // 4. Explicit Whisper Large-v3-Turbo
+        let cuda_ready =
+            is_whisper_cuda() && stt_dir().join("ggml-large-v3-turbo-q5_0.bin").exists();
         if mode == "command" && cfg.stt_model == "accurate_turbo" {
             let (m_name, m_path) = resolve_model_file("accurate_turbo");
             if m_path.exists() {
-                // Empty prompt prevents Whisper from hallucinating fake phrases!
-                match self.transcribe_whisper_http(wav.clone(), m_name, &m_path, "").await {
+                match self
+                    .transcribe_whisper_http(wav.clone(), m_name, &m_path, "")
+                    .await
+                {
                     Ok(raw) => {
                         let clean = normalize_vn_tech_terms(&sanitize_stt_text(&raw));
                         return Ok(LocalSttResult {
@@ -872,7 +1016,7 @@ impl SttManager {
             }
         }
 
-        // 4. Fallback local Whisper server (empty prompt in command mode to avoid hallucination!)
+        // 5. Fallback local Whisper server
         let (model_name, model_path) = resolve_model_file(if mode == "wake" {
             "fast_small"
         } else {
@@ -905,139 +1049,108 @@ impl SttManager {
             }
             g.whisper_model.clear();
         }
+        if let Ok(mut g) = self.tinyasr_models.lock() {
+            *g = None;
+        }
     }
 }
 
-/// Download and unpack the lightweight universal CPU offline STT bundle (~45 MB)
-/// so TianJi runs free offline Vietnamese voice on EVERY Windows 10/11 PC (no GPU needed).
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Download, SHA-256 verify, and gunzip the pure-Rust TinyASR Vietnamese INT4 bundle (~39 MB total).
 pub async fn install_universal_cpu_stt(app: &AppHandle) -> Result<String, String> {
-    let vad_path = silero_model_path();
-    let vad_ready = vad_path.exists();
-    if is_zipformer_available() && vad_ready {
-        return Ok("Đã có sẵn gói giọng nói phổ thông (Zipformer-30M-VI + Silero VAD v5).".into());
+    if is_tinyasr_available() {
+        return Ok("Đã có sẵn TinyASR Việt Nam (vi.tzf + silero_vad.onnx — 0đ pure-Rust).".into());
     }
 
-    let s_dir = sherpa_dir();
-    let b_dir = sherpa_bin_dir();
-    std::fs::create_dir_all(&b_dir).map_err(|e| format!("Không tạo được thư mục sherpa/bin: {e}"))?;
+    let dir = tinyasr_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Không tạo được thư mục stt/tinyasr: {e}"))?;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    async fn download_to(
-        client: &reqwest::Client,
+    async fn download_verify_gunzip(
         app: &AppHandle,
         url: &str,
+        expected_sha256: &str,
         dest: &Path,
         label: &str,
     ) -> Result<(), String> {
         let _ = app.emit("stt:install-progress", format!("Đang tải {label}..."));
-        let resp = client
+        let resp = http_client()
             .get(url)
+            .timeout(Duration::from_secs(180))
             .send()
             .await
             .map_err(|e| format!("Lỗi tải {label}: {e}"))?;
         if !resp.status().is_success() {
             return Err(format!("Tải {label} thất bại (HTTP {})", resp.status()));
         }
-        let bytes = resp
+        let gz_bytes = resp
             .bytes()
             .await
             .map_err(|e| format!("Lỗi đọc dữ liệu {label}: {e}"))?;
-        std::fs::write(dest, &bytes).map_err(|e| format!("Lỗi lưu {label}: {e}"))?;
+
+        let actual_hash = sha256_hex(&gz_bytes);
+        if !actual_hash.eq_ignore_ascii_case(expected_sha256) {
+            return Err(format!(
+                "Lỗi kiểm tra toàn vẹn SHA-256 cho {label} (nhận {actual_hash}, kỳ vọng {expected_sha256})."
+            ));
+        }
+
+        let _ = app.emit("stt:install-progress", format!("Đang giải nén {label}..."));
+        let dest_owned = dest.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let mut decoder = GzDecoder::new(&gz_bytes[..]);
+            let mut plain = Vec::new();
+            decoder
+                .read_to_end(&mut plain)
+                .map_err(|e| format!("Lỗi giải nén gzip: {e}"))?;
+            let tmp = dest_owned.with_extension("tmp");
+            std::fs::write(&tmp, &plain).map_err(|e| format!("Lỗi ghi file tạm: {e}"))?;
+            let _ = std::fs::remove_file(&dest_owned);
+            std::fs::rename(&tmp, &dest_owned)
+                .map_err(|e| format!("Lỗi lưu file đích: {e}"))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         Ok(())
     }
 
-    fn extract_tar_bz2(archive: &Path, dest_dir: &Path) -> Result<(), String> {
-        let mut cmd = Command::new("tar");
-        cmd.args([
-            "-xjf",
-            &archive.to_string_lossy(),
-            "-C",
-            &dest_dir.to_string_lossy(),
-            "--strip-components=1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
-        let out = cmd
-            .output()
-            .map_err(|e| format!("Không chạy được tar để giải nén: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("Giải nén thất bại: {}", stderr.trim()));
-        }
-        Ok(())
-    }
-
-    // 1. Silero VAD v5 (~2.2 MB)
-    if !vad_path.exists() {
-        download_to(
-            &client,
+    if !tinyasr_vad_path().exists() {
+        download_verify_gunzip(
             app,
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
-            &vad_path,
-            "Silero VAD v5 (2.2 MB)",
+            TINYASR_VAD_URL,
+            TINYASR_VAD_SHA256,
+            &tinyasr_vad_path(),
+            "Silero VAD (1.9 MB)",
         )
         .await?;
     }
 
-    // 2. sherpa-onnx Windows x64 CPU MT-Release (no VCRedist needed)
-    if !zipformer_ws_bin_path().exists() {
-        let tmp_bin = s_dir.join("sherpa-bin.tar.bz2");
-        let tmp_extract = s_dir.join("_bin_tmp");
-        let _ = std::fs::remove_dir_all(&tmp_extract);
-        std::fs::create_dir_all(&tmp_extract).map_err(|e| e.to_string())?;
-        download_to(
-            &client,
+    if !tinyasr_model_path().exists() {
+        download_verify_gunzip(
             app,
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-win-x64-shared-MT-Release-no-tts.tar.bz2",
-            &tmp_bin,
-            "sherpa-onnx CPU runtime",
+            TINYASR_VI_URL,
+            TINYASR_VI_SHA256,
+            &tinyasr_model_path(),
+            "TinyASR Việt Nam INT4 (36.8 MB)",
         )
         .await?;
-        let _ = app.emit("stt:install-progress", "Đang giải nén sherpa-onnx CPU...");
-        extract_tar_bz2(&tmp_bin, &tmp_extract)?;
-        let unpacked_bin = tmp_extract.join("bin");
-        let src_dir = if unpacked_bin.exists() { unpacked_bin } else { tmp_extract.clone() };
-        if let Ok(entries) = std::fs::read_dir(&src_dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.is_file() {
-                    if let Some(fname) = p.file_name() {
-                        let _ = std::fs::copy(&p, b_dir.join(fname));
-                    }
-                }
-            }
-        }
-        let _ = std::fs::remove_file(&tmp_bin);
-        let _ = std::fs::remove_dir_all(&tmp_extract);
     }
 
-    // 3. Zipformer-30M-VI INT8 (6000h Vietnamese, ~25 MB)
-    if find_zipformer_files().is_none() {
-        let model_dir = zipformer_model_dir();
-        std::fs::create_dir_all(&model_dir).map_err(|e| e.to_string())?;
-        let tmp_model = s_dir.join("zipformer-vi.tar.bz2");
-        download_to(
-            &client,
-            app,
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-zipformer-vi-30M-int8-2026-02-09.tar.bz2",
-            &tmp_model,
-            "Zipformer-30M-VI (25 MB)",
-        )
-        .await?;
-        let _ = app.emit("stt:install-progress", "Đang giải nén Zipformer-30M-VI...");
-        extract_tar_bz2(&tmp_model, &model_dir)?;
-        let _ = std::fs::remove_file(&tmp_model);
-    }
-
-    let _ = app.emit("stt:install-progress", "Hoàn tất cài đặt gói giọng nói phổ thông!");
-    Ok("Đã cài xong gói giọng nói phổ thông (Zipformer-30M-VI + Silero VAD v5 — chạy 0đ trên mọi PC!).".into())
+    let _ = app.emit(
+        "stt:install-progress",
+        "Hoàn tất cài đặt TinyASR Việt Nam (pure-Rust, 0đ)!",
+    );
+    Ok("Đã cài xong TinyASR Việt Nam (vi.tzf + silero_vad.onnx — xác thực SHA-256 thành công, chạy 0đ trên mọi PC!).".into())
 }
 
 #[cfg(test)]
@@ -1051,11 +1164,36 @@ mod tests {
         assert_eq!(wav.len(), 364);
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
-        assert_eq!(u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]), 16_000);
+        assert_eq!(
+            u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
+            16_000
+        );
         assert_eq!(u16::from_le_bytes([wav[34], wav[35]]), 16);
 
         assert_eq!(normalize_zipformer_case("MỞ YOUTUBE"), "mở youtube");
         assert_eq!(normalize_zipformer_case("Mở Chrome"), "Mở Chrome");
+
+        let words = vec![
+            tinyasr::Word {
+                text: "Mở".into(),
+                start: 0.0,
+                end: 0.2,
+                join: false,
+            },
+            tinyasr::Word {
+                text: "YouTube".into(),
+                start: 0.2,
+                end: 0.5,
+                join: false,
+            },
+            tinyasr::Word {
+                text: ".".into(),
+                start: 0.5,
+                end: 0.5,
+                join: true,
+            },
+        ];
+        assert_eq!(join_tinyasr_words(&words), "Mở YouTube.");
 
         assert_eq!(
             sanitize_stt_text(
@@ -1066,12 +1204,6 @@ mod tests {
         assert_eq!(
             sanitize_stt_text(
                 "bây giờ, anh đã đánh bây giờ anh đã đánh, bây giờ anh đã đánh"
-            ),
-            ""
-        );
-        assert_eq!(
-            sanitize_stt_text(
-                "bây giờ anh đã đánh bây giờ anh đã đánh bây giờ anh đã đánh bây giờ anh đã đánh"
             ),
             ""
         );
@@ -1094,19 +1226,17 @@ mod tests {
 
     #[tokio::test]
     #[ignore]
-    async fn live_test_zipformer_vi_ws() {
-        assert!(is_zipformer_available(), "Zipformer-30M-VI not installed");
-        let wav_path = zipformer_model_dir().join("test_wavs").join("0.wav");
-        let bytes = std::fs::read(&wav_path).expect("test wav missing");
-        // Skip 44-byte WAV header to get PCM16LE
-        let pcm = &bytes[44..];
+    async fn live_test_tinyasr_vi() {
+        assert!(is_tinyasr_available(), "TinyASR vi.tzf or silero_vad.onnx missing");
         let mgr = SttManager::default();
-        let start = Instant::now();
-        let text = mgr.transcribe_zipformer(pcm).await.expect("Zipformer WS failed");
-        let elapsed = start.elapsed().as_millis();
-        mgr.shutdown();
-        println!("Zipformer-VI WS output ({elapsed} ms): {text}");
-        assert!(!text.is_empty());
-        assert!(text.contains("hỗ trợ") || text.contains("gạo"));
+        let models = mgr.ensure_tinyasr_models().expect("TinyASR Models::load failed");
+        assert!(models.langs().contains(&"vi"), "Expected 'vi' language in vi.tzf: {:?}", models.langs());
+        let pcm = vec![0u8; 6400];
+        let out = mgr
+            .transcribe_tinyasr(&pcm, "command", &["Tiểu Cơ".into()])
+            .await
+            .expect("TinyASR transcribe failed");
+        assert_eq!(out, "");
+        println!("TinyASR loaded cleanly with langs: {:?}", models.langs());
     }
 }

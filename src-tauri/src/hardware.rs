@@ -119,15 +119,17 @@ fn compute_hardware_profile() -> HardwareProfile {
         ("CPU Only".to_string(), "unknown".to_string(), 0, false)
     };
 
-    let recommended_stt = if crate::stt::is_zipformer_available() {
-        "zipformer_vi".to_string()
+    let recommended_stt = if crate::stt::is_tinyasr_available() {
+        "tinyasr_vi".to_string()
     } else if has_nvidia_cuda
         && crate::stt::whisper_cuda_bin_path().exists()
         && crate::stt::stt_dir().join("ggml-large-v3-turbo-q5_0.bin").exists()
     {
         "accurate_turbo".to_string()
+    } else if crate::stt::is_zipformer_available() {
+        "zipformer_vi".to_string()
     } else {
-        "fast_small".to_string()
+        "tinyasr_vi".to_string()
     };
 
     let gpu_label = if has_nvidia_cuda && vram_mb > 0 {
@@ -171,7 +173,7 @@ mod tests {
         assert!(!p.summary.is_empty());
         assert!(matches!(
             p.recommended_stt.as_str(),
-            "accurate_turbo" | "zipformer_vi" | "fast_small"
+            "tinyasr_vi" | "accurate_turbo" | "zipformer_vi" | "fast_small"
         ));
     }
 }

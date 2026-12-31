@@ -4,26 +4,20 @@ import type {
   AvatarMode,
   ConfirmationRequest,
   LlmProvider,
-  SkydiveMode,
-  SttModelPref,
-  ThinkingLevel,
-  TianjiConfig,
-  VoiceStyle
+  TianjiConfig
 } from "../shared/types";
 import {
-  hasCjkCharacters,
-  lookupKnownViTranslation
-} from "../shared/replyParser";
-import {
   DEFAULT_READY_GREETING,
-  DEFAULT_WAKE_PHRASES,
-  parseWakePhrases
+  DEFAULT_WAKE_PHRASES
 } from "../shared/wakeMatcher";
 import { Armillary3DOrb } from "./armillary3d";
 import { GuofengAvatarStage } from "./guofengAvatar";
 import { TianjiLiveClient, type TranscriptEntry } from "./liveClient";
+import { setupOrbInteraction } from "./orbInteraction";
 import { OverlayCanvas } from "./overlayCanvas";
+import { createSettingsController } from "./settingsController";
 import { sfx } from "./sfx";
+import { TranscriptView } from "./transcriptView";
 import { XiaoxiaoTtsPlayer } from "./ttsPlayer";
 import { WakeWordListener, type WakeListenerStatus } from "./wakeListener";
 
@@ -52,10 +46,6 @@ const overlayCanvasEl = document.getElementById("overlay-canvas") as HTMLCanvasE
 const astrolabeCanvasEl = document.getElementById("astrolabe-canvas") as HTMLCanvasElement;
 const maidenCanvasEl = document.getElementById("maiden-canvas") as HTMLCanvasElement | null;
 const vrmCanvasEl = document.getElementById("vrm-canvas") as HTMLCanvasElement | null;
-const selectAvatarMode = document.getElementById("select-avatar-mode") as HTMLSelectElement | null;
-const inputVrmFile = document.getElementById("input-vrm-file") as HTMLInputElement | null;
-const btnLoadVrm = document.getElementById("btn-load-vrm") as HTMLButtonElement | null;
-const vrmFileStatus = document.getElementById("vrm-file-status") as HTMLSpanElement | null;
 const remoteAudioEl = document.getElementById("remote-audio") as HTMLAudioElement;
 const orbContainer = document.getElementById("orb-container") as HTMLDivElement;
 const orbStatusDot = document.getElementById("orb-status-dot") as HTMLSpanElement;
@@ -81,66 +71,6 @@ const transcriptFeed = document.getElementById("transcript-feed") as HTMLDivElem
 const textInputForm = document.getElementById("text-input-form") as HTMLFormElement;
 const textCommandInput = document.getElementById("text-command-input") as HTMLInputElement;
 
-// Settings elements
-const selectLlmProvider = document.getElementById("select-llm-provider") as HTMLSelectElement;
-const localPcSettingsGroup = document.getElementById("local-pc-settings-group") as HTMLDivElement;
-const localOllamaStatusEl = document.getElementById("local-ollama-status") as HTMLDivElement;
-const selectLocalModel = document.getElementById("select-local-model") as HTMLSelectElement;
-const btnRefreshLocalModels = document.getElementById("btn-refresh-local-models") as HTMLButtonElement;
-const toggleLocalTools = document.getElementById("toggle-local-tools") as HTMLInputElement;
-const toggleLocalVision = document.getElementById("toggle-local-vision") as HTMLInputElement;
-const btnTestLocalOllama = document.getElementById("btn-test-local-ollama") as HTMLButtonElement;
-const geminiSettingsGroup = document.getElementById("gemini-settings-group") as HTMLDivElement;
-const inputGeminiModel = document.getElementById("input-gemini-model") as HTMLInputElement | null;
-const openaiSettingsGroup = document.getElementById("openai-settings-group") as HTMLDivElement;
-const openaiPresetChips = document.getElementById("openai-preset-chips") as HTMLDivElement | null;
-const inputOpenaiUrl = document.getElementById("input-openai-url") as HTMLInputElement;
-const inputOpenaiModel = document.getElementById("input-openai-model") as HTMLInputElement;
-const openaiKeyStatus = document.getElementById("openai-key-status") as HTMLDivElement;
-const inputOpenaiKey = document.getElementById("input-openai-key") as HTMLInputElement;
-const btnClearOpenaiKey = document.getElementById("btn-clear-openai-key") as HTMLButtonElement;
-const toggleOpenaiTools = document.getElementById("toggle-openai-tools") as HTMLInputElement;
-const toggleOpenaiVision = document.getElementById("toggle-openai-vision") as HTMLInputElement;
-const btnTestOpenai = document.getElementById("btn-test-openai") as HTMLButtonElement;
-const anthropicSettingsGroup = document.getElementById("anthropic-settings-group") as HTMLDivElement | null;
-const inputAnthropicUrl = document.getElementById("input-anthropic-url") as HTMLInputElement | null;
-const inputAnthropicModel = document.getElementById("input-anthropic-model") as HTMLInputElement | null;
-const anthropicKeyStatus = document.getElementById("anthropic-key-status") as HTMLDivElement | null;
-const inputAnthropicKey = document.getElementById("input-anthropic-key") as HTMLInputElement | null;
-const btnClearAnthropicKey = document.getElementById("btn-clear-anthropic-key") as HTMLButtonElement | null;
-const toggleAnthropicVision = document.getElementById("toggle-anthropic-vision") as HTMLInputElement | null;
-const btnTestAnthropic = document.getElementById("btn-test-anthropic") as HTMLButtonElement | null;
-const apiKeyStatus = document.getElementById("api-key-status") as HTMLDivElement;
-const inputApiKey = document.getElementById("input-api-key") as HTMLInputElement;
-const btnClearKey = document.getElementById("btn-clear-key") as HTMLButtonElement;
-const selectSkydiveMode = document.getElementById("select-skydive-mode") as HTMLSelectElement;
-const selectSttModel = document.getElementById("select-stt-model") as HTMLSelectElement;
-const hardwareProfileStatus = document.getElementById("hardware-profile-status") as HTMLDivElement | null;
-const btnInstallUniversalStt = document.getElementById("btn-install-universal-stt") as HTMLButtonElement | null;
-const selectMicDevice = document.getElementById("select-mic-device") as HTMLSelectElement | null;
-const btnRefreshMics = document.getElementById("btn-refresh-mics") as HTMLButtonElement | null;
-const toggleNeuralAudioFilter = document.getElementById("toggle-neural-audio-filter") as HTMLInputElement | null;
-const memoryCdpStatus = document.getElementById("memory-cdp-status") as HTMLDivElement;
-const btnOpenExtension = document.getElementById("btn-open-extension") as HTMLButtonElement | null;
-const btnLaunchCdp = document.getElementById("btn-launch-cdp") as HTMLButtonElement;
-const selectVoiceStyle = document.getElementById("select-voice-style") as HTMLSelectElement;
-const selectVoicePreset = document.getElementById("select-voice-preset") as HTMLSelectElement;
-const btnPreviewVoice = document.getElementById("btn-preview-voice") as HTMLButtonElement;
-const toggleEtherealVoice = document.getElementById("toggle-ethereal-voice") as HTMLInputElement;
-const selectThinking = document.getElementById("select-thinking") as HTMLSelectElement;
-const inputVisionInterval = document.getElementById("input-vision-interval") as HTMLInputElement;
-const toggleSfx = document.getElementById("toggle-sfx") as HTMLInputElement;
-const toggleConfirm = document.getElementById("toggle-confirm") as HTMLInputElement;
-const toggleAutolaunch = document.getElementById("toggle-autolaunch") as HTMLInputElement;
-const toggleStartHidden = document.getElementById("toggle-start-hidden") as HTMLInputElement;
-const toggleWakeWord = document.getElementById("toggle-wake-word") as HTMLInputElement;
-const inputWakePhrases = document.getElementById("input-wake-phrases") as HTMLInputElement;
-const inputReadyGreeting = document.getElementById("input-ready-greeting") as HTMLInputElement;
-const toggleAutoGreet = document.getElementById("toggle-auto-greet") as HTMLInputElement;
-const inputAutoSleep = document.getElementById("input-auto-sleep") as HTMLInputElement;
-const btnSaveSettings = document.getElementById("btn-save-settings") as HTMLButtonElement;
-const btnQuitApp = document.getElementById("btn-quit-app") as HTMLButtonElement;
-
 // Confirmation modal elements
 const confirmModal = document.getElementById("confirm-modal") as HTMLDivElement;
 const confirmTitle = document.getElementById("confirm-title") as HTMLHeadingElement;
@@ -157,13 +87,13 @@ let currentConfig: TianjiConfig = {
   localSupportsVision: false,
   skydiveMode: "auto",
   localVisionModel: "qwen2.5vl:3b",
-  sttModel: "auto",
+  sttModel: "tinyasr_vi",
   micDeviceId: "",
   neuralAudioFilter: true,
   avatarMode: "maiden_25d",
   hasApiKey: false,
   maskedApiKey: "",
-  geminiModel: "gemini-3.5-flash",
+  geminiModel: "gemini-2.5-flash",
   openaiBaseUrl: "http://localhost:11434/v1",
   hasOpenaiApiKey: false,
   maskedOpenaiApiKey: "",
@@ -203,14 +133,31 @@ let wakeResumeTimer: number | null = null;
 let autoSleepTimer: number | null = null;
 let isKilledState = false;
 let activeConfirmId: string | null = null;
-const captionElements = new Map<string, HTMLDivElement>();
-let hoveredZones = 0;
-let leaveTimer: number | null = null;
-let isDraggingOrb = false;
 
 const overlayCanvas = new OverlayCanvas(overlayCanvasEl);
 const astrolabe = new Armillary3DOrb(astrolabeCanvasEl);
 const avatarStage = maidenCanvasEl ? new GuofengAvatarStage(maidenCanvasEl, vrmCanvasEl) : null;
+const transcriptView = new TranscriptView(
+  transcriptFeed,
+  telemetryStrip,
+  () => currentConfig.voiceStyle
+);
+
+const orbInteraction = setupOrbInteraction({
+  orbContainer,
+  scrollStage,
+  scrollDrawer,
+  confirmModal,
+  astrolabe,
+  avatarStage,
+  onOrbTap: () => {
+    void toggleAwaken();
+  }
+});
+
+function updateIgnoreMouse(): void {
+  orbInteraction.updateIgnoreMouse();
+}
 
 function applyAvatarMode(mode: AvatarMode): void {
   orbContainer.classList.toggle("mode-maiden", mode === "maiden_25d");
@@ -259,16 +206,7 @@ function showDrawer(): void {
 }
 
 async function refreshMemoryCdpOverview(): Promise<void> {
-  try {
-    const info = await window.tianji.getMemoryOverview();
-    const extTxt = info.extensionConnected
-      ? "Extension: Đã kết nối"
-      : "Extension: Chưa cài";
-    const cdpTxt = info.cdpConnected ? "CDP: Đã mở" : "CDP: Tắt";
-    memoryCdpStatus.textContent = `SQLite: ${info.factCount} ký ức · ${info.routineNames.length} thói quen · ${extTxt} · ${cdpTxt}`;
-  } catch {
-    memoryCdpStatus.textContent = "Chưa đọc được trạng thái trí nhớ / trình duyệt.";
-  }
+  await settingsController.refreshMemoryCdpOverview();
 }
 
 function updateTelemetryStrip(summary: {
@@ -278,23 +216,7 @@ function updateTelemetryStrip(summary: {
   lastTotalMs?: number;
   lastToolCount?: number;
 }): void {
-  const parts: string[] = [];
-  if (typeof summary.lastSttMs === "number") {
-    parts.push(`STT ${(summary.lastSttMs / 1000).toFixed(1)}s`);
-  }
-  if (typeof summary.lastLlmMs === "number") {
-    parts.push(`AI ${(summary.lastLlmMs / 1000).toFixed(1)}s`);
-  }
-  if (typeof summary.lastTotalMs === "number") {
-    parts.push(`Tổng ${(summary.lastTotalMs / 1000).toFixed(1)}s`);
-  }
-  if (typeof summary.lastToolCount === "number" && summary.lastToolCount > 0) {
-    parts.push(`${summary.lastToolCount} tool`);
-  }
-  if (parts.length > 0) {
-    telemetryStrip.textContent = parts.join(" · ");
-    telemetryStrip.classList.remove("hidden");
-  }
+  transcriptView.updateTelemetry(summary);
 }
 
 function hideDrawer(): void {
@@ -472,7 +394,7 @@ function getActiveModelName(): string {
   if (currentConfig.llmProvider === "anthropic")
     return currentConfig.anthropicModel || "claude-sonnet-4-5";
   if (currentConfig.llmProvider === "gemini")
-    return currentConfig.geminiModel || "gemini-3.5-flash";
+    return currentConfig.geminiModel || "gemini-2.5-flash";
   return currentConfig.openaiModel;
 }
 
@@ -481,43 +403,6 @@ function activeProviderSupportsVision(): boolean {
   if (currentConfig.llmProvider === "anthropic")
     return currentConfig.anthropicSupportsVision ?? true;
   return currentConfig.openaiSupportsVision;
-}
-
-function populateLocalModelOptions(models: string[], activeModel: string): void {
-  const unique = Array.from(
-    new Set([activeModel, ...models].map((m) => m.trim()).filter((m) => m.length > 0))
-  );
-  selectLocalModel.innerHTML = "";
-  for (const modelName of unique) {
-    const opt = document.createElement("option");
-    opt.value = modelName;
-    opt.textContent = modelName;
-    selectLocalModel.appendChild(opt);
-  }
-  selectLocalModel.value = activeModel;
-}
-
-async function refreshLocalOllamaUi(): Promise<void> {
-  localOllamaStatusEl.textContent = "Đang kiểm tra Ollama cục bộ...";
-  try {
-    const status = await window.tianji.getLocalOllamaStatus();
-    localOllamaStatusEl.textContent = status.message;
-    const preferred = selectLocalModel.value || status.activeModel || currentConfig.localModel;
-    populateLocalModelOptions(status.models, preferred);
-  } catch (err) {
-    localOllamaStatusEl.textContent =
-      err instanceof Error ? err.message : "Không kiểm tra được trạng thái Ollama.";
-  }
-}
-
-function syncProviderVisibility(provider: LlmProvider): void {
-  localPcSettingsGroup.classList.toggle("hidden", provider !== "local_pc");
-  geminiSettingsGroup.classList.toggle("hidden", provider !== "gemini");
-  openaiSettingsGroup.classList.toggle("hidden", provider !== "openai_compatible");
-  anthropicSettingsGroup?.classList.toggle("hidden", provider !== "anthropic");
-  if (provider === "local_pc") {
-    void refreshLocalOllamaUi();
-  }
 }
 
 async function runProviderTextTurn(value: string): Promise<void> {
@@ -653,97 +538,12 @@ function setAssistantState(state: AssistantState): void {
   }
 }
 
-let lastLiveModelCaptionId: string | null = null;
-
-function setCaptionViSubtitle(captionId: string, viText: string): void {
-  const cleaned = viText.trim();
-  if (!cleaned) return;
-  const el = captionElements.get(captionId);
-  if (!el) return;
-  let sub = el.querySelector(".caption-vi-sub") as HTMLDivElement | null;
-  if (!sub) {
-    sub = document.createElement("div");
-    sub.className = "caption-vi-sub";
-    el.appendChild(sub);
-  }
-  sub.textContent = `Dịch: ${cleaned}`;
-  transcriptFeed.scrollTop = transcriptFeed.scrollHeight;
-}
-
-function attachViSubtitleIfNeeded(captionId: string, text: string): void {
-  if (currentConfig.voiceStyle !== "guofeng_zh" || !hasCjkCharacters(text)) {
-    return;
-  }
-  const known = lookupKnownViTranslation(text);
-  if (known) {
-    setCaptionViSubtitle(captionId, known);
-    return;
-  }
-  void window.tianji
-    .translateToVietnamese(text)
-    .then((vi) => {
-      if (vi) setCaptionViSubtitle(captionId, vi);
-    })
-    .catch(() => {
-      // Subtitle is best-effort and never blocks speech
-    });
-}
-
 function appendOrUpdateTranscript(
   entry: TranscriptEntry,
   viSubtitle?: string,
   toolsExecuted?: string[]
 ): void {
-  const empty = transcriptFeed.querySelector(".transcript-empty");
-  if (empty) empty.remove();
-
-  let el = captionElements.get(entry.id);
-  if (!el) {
-    el = document.createElement("div");
-    el.className = `caption-item ${entry.source}`;
-    const role = document.createElement("div");
-    role.className = "caption-role";
-    role.textContent =
-      entry.source === "user"
-        ? "Chủ nhân"
-        : entry.source === "model"
-        ? "Thiên Cơ"
-        : "Hệ thống";
-    const body = document.createElement("div");
-    body.className = "caption-body";
-    el.appendChild(role);
-    el.appendChild(body);
-    transcriptFeed.appendChild(el);
-    captionElements.set(entry.id, el);
-  }
-
-  const body = el.querySelector(".caption-body");
-  if (body) {
-    body.textContent = entry.text;
-  }
-
-  if (entry.source === "model") {
-    lastLiveModelCaptionId = entry.id;
-  }
-
-  if (toolsExecuted && toolsExecuted.length > 0) {
-    let tag = el.querySelector(".caption-tools-tag") as HTMLDivElement | null;
-    if (!tag) {
-      tag = document.createElement("div");
-      tag.className = "caption-tools-tag";
-      el.appendChild(tag);
-    }
-    const uniq = Array.from(new Set(toolsExecuted));
-    tag.textContent = `✓ Đã thực thi: ${uniq.join(", ")}`;
-  }
-
-  if (viSubtitle) {
-    setCaptionViSubtitle(entry.id, viSubtitle);
-  } else if (entry.source === "model" && entry.final) {
-    attachViSubtitleIfNeeded(entry.id, entry.text);
-  }
-
-  transcriptFeed.scrollTop = transcriptFeed.scrollHeight;
+  transcriptView.appendOrUpdate(entry, viSubtitle, toolsExecuted);
 }
 
 const liveClient = new TianjiLiveClient(remoteAudioEl, {
@@ -770,8 +570,9 @@ const liveClient = new TianjiLiveClient(remoteAudioEl, {
     if (isEdgeVoiceId(currentConfig.voice)) {
       void ttsPlayer.enqueue(text, currentConfig.voice);
     }
-    if (lastLiveModelCaptionId) {
-      attachViSubtitleIfNeeded(lastLiveModelCaptionId, text);
+    const lastId = transcriptView.getLastModelCaptionId();
+    if (lastId) {
+      transcriptView.attachViSubtitleIfNeeded(lastId, text);
     }
   },
   onInterrupted: () => {
@@ -887,82 +688,31 @@ function updateWakeToggleButton(): void {
   btnWakeToggle.classList.toggle("active-jade", currentConfig.wakeWordEnabled);
 }
 
-function applyConfigToUi(cfg: TianjiConfig): void {
-  currentConfig = cfg;
-  sfx.enabled = cfg.sfxEnabled;
-  selectLlmProvider.value = cfg.llmProvider;
-  populateLocalModelOptions([cfg.localModel], cfg.localModel);
-  toggleLocalTools.checked = cfg.localSupportsTools;
-  toggleLocalVision.checked = cfg.localSupportsVision;
-  syncProviderVisibility(cfg.llmProvider);
-  if (inputGeminiModel) {
-    inputGeminiModel.value = cfg.geminiModel || "gemini-3.5-flash";
-  }
-  inputOpenaiUrl.value = cfg.openaiBaseUrl;
-  inputOpenaiModel.value = cfg.openaiModel;
-  openaiKeyStatus.textContent = cfg.hasOpenaiApiKey
-    ? `Đã nạp khóa: ${cfg.maskedOpenaiApiKey}`
-    : "Không dùng khóa (chế độ local)";
-  toggleOpenaiTools.checked = cfg.openaiSupportsTools;
-  toggleOpenaiVision.checked = cfg.openaiSupportsVision;
-  if (inputAnthropicUrl) {
-    inputAnthropicUrl.value = cfg.anthropicBaseUrl || "https://api.anthropic.com";
-  }
-  if (inputAnthropicModel) {
-    inputAnthropicModel.value = cfg.anthropicModel || "claude-sonnet-4-5";
-  }
-  if (anthropicKeyStatus) {
-    anthropicKeyStatus.textContent = cfg.hasAnthropicApiKey
-      ? `Đã nạp khóa: ${cfg.maskedAnthropicApiKey}`
-      : "Chưa nạp Anthropic API Key";
-  }
-  if (toggleAnthropicVision) {
-    toggleAnthropicVision.checked = cfg.anthropicSupportsVision ?? true;
-  }
-  apiKeyStatus.textContent = cfg.hasApiKey
-    ? `Đã nạp Linh Thạch: ${cfg.maskedApiKey}`
-    : "Chưa nạp khóa (vào mục Linh Thạch để nhập Gemini API Key)";
-  selectSkydiveMode.value = cfg.skydiveMode;
-  selectSttModel.value = cfg.sttModel || "auto";
-  if (selectMicDevice) {
-    const exists = Array.from(selectMicDevice.options).some((o) => o.value === (cfg.micDeviceId || ""));
-    if (exists) selectMicDevice.value = cfg.micDeviceId || "";
-  }
-  if (toggleNeuralAudioFilter) {
-    toggleNeuralAudioFilter.checked = cfg.neuralAudioFilter ?? true;
-  }
-  const avMode = (cfg.avatarMode || "maiden_25d") as AvatarMode;
-  if (selectAvatarMode) selectAvatarMode.value = avMode;
-  applyAvatarMode(avMode);
-  wakeListener.configureAudio(cfg.micDeviceId || "", cfg.neuralAudioFilter ?? true);
-  selectVoiceStyle.value = cfg.voiceStyle;
-  const matchingOption = Array.from(selectVoicePreset.options).find(
-    (opt) => opt.value === cfg.voice
-  );
-  selectVoicePreset.value = matchingOption
-    ? cfg.voice
-    : "zh-CN-XiaoxiaoNeural";
-  toggleEtherealVoice.checked = cfg.etherealVoiceEffect;
-  liveClient.setEtherealVoiceEffect(cfg.etherealVoiceEffect);
-  ttsPlayer.setEtherealEffect(cfg.etherealVoiceEffect);
-  selectThinking.value = cfg.thinkingLevel;
-  inputVisionInterval.value = String(cfg.screenVisionFpsMs);
-  toggleSfx.checked = cfg.sfxEnabled;
-  toggleConfirm.checked = cfg.confirmSensitiveActions;
-  toggleAutolaunch.checked = cfg.autoLaunch;
-  toggleStartHidden.checked = cfg.startHidden;
-  toggleWakeWord.checked = cfg.wakeWordEnabled;
-  inputWakePhrases.value = cfg.wakePhrases.join(", ");
-  inputReadyGreeting.value = cfg.readyGreeting;
-  toggleAutoGreet.checked = cfg.autoGreetOnAwaken;
-  inputAutoSleep.value = String(cfg.autoSleepSeconds);
-  updateWakeToggleButton();
-  wakeListener.updatePhrases(cfg.wakePhrases);
-  if (currentState === "dormant") {
+const settingsController = createSettingsController({
+  getConfig: () => currentConfig,
+  setConfig: (cfg) => {
+    currentConfig = cfg;
+  },
+  getAssistantState: () => currentState,
+  isKilled: () => isKilledState,
+  isEdgeVoiceId,
+  applyAvatarMode,
+  updateWakeToggleButton,
+  updateDormantPillLabel,
+  setIdleSubtitle: (cfg) => {
     sessionSubtitle.textContent = cfg.wakeWordEnabled
       ? `Chờ khẩu lệnh: ${cfg.wakePhrases.join(" / ")}`
       : "Khí linh chờ lệnh · Alt+Space";
-  }
+  },
+  showNotice,
+  liveClient,
+  ttsPlayer,
+  wakeListener,
+  avatarStage
+});
+
+function applyConfigToUi(cfg: TianjiConfig): void {
+  settingsController.applyConfigToUi(cfg);
 }
 
 async function awakenWithGreeting(heardPhrase?: string): Promise<void> {
@@ -1092,87 +842,6 @@ function triggerDemoSpiritArray(): void {
   });
 }
 
-// Mouse pass-through handling for interactive zones
-function updateIgnoreMouse(): void {
-  const modalOpen = !confirmModal.classList.contains("hidden");
-  const shouldCapture = hoveredZones > 0 || isDraggingOrb || modalOpen;
-  window.tianji.setIgnoreMouseEvents(!shouldCapture);
-}
-
-document.querySelectorAll(".interactive-zone").forEach((zone) => {
-  zone.addEventListener("mouseenter", () => {
-    if (leaveTimer !== null) {
-      window.clearTimeout(leaveTimer);
-      leaveTimer = null;
-    }
-    hoveredZones += 1;
-    updateIgnoreMouse();
-  });
-  zone.addEventListener("mouseleave", () => {
-    hoveredZones = Math.max(0, hoveredZones - 1);
-    if (hoveredZones === 0) {
-      leaveTimer = window.setTimeout(() => {
-        leaveTimer = null;
-        updateIgnoreMouse();
-      }, 90);
-    }
-  });
-});
-
-// Orb click + drag
-let dragStartX = 0;
-let dragStartY = 0;
-let orbStartLeft = 0;
-let orbStartTop = 0;
-let dragMoved = false;
-
-orbContainer.addEventListener("pointerdown", (e) => {
-  if ((e.target as HTMLElement).id === "drawer-toggle-btn") return;
-  isDraggingOrb = true;
-  dragMoved = false;
-  dragStartX = e.clientX;
-  dragStartY = e.clientY;
-  const rect = orbContainer.getBoundingClientRect();
-  orbStartLeft = rect.left;
-  orbStartTop = rect.top;
-  orbContainer.setPointerCapture(e.pointerId);
-  updateIgnoreMouse();
-});
-
-orbContainer.addEventListener("pointermove", (e) => {
-  if (!isDraggingOrb) {
-    const rect = orbContainer.getBoundingClientRect();
-    const nx = (e.clientX - (rect.left + rect.width / 2)) / (rect.width / 2);
-    const ny = (e.clientY - (rect.top + rect.height / 2)) / (rect.height / 2);
-    astrolabe.setPointerTilt(nx, ny);
-    avatarStage?.setPointerTilt(nx, ny);
-    return;
-  }
-  const dx = e.clientX - dragStartX;
-  const dy = e.clientY - dragStartY;
-  if (Math.hypot(dx, dy) > 5) dragMoved = true;
-  const nextLeft = Math.max(12, Math.min(window.innerWidth - 158, orbStartLeft + dx));
-  const nextTop = Math.max(12, Math.min(window.innerHeight - 168, orbStartTop + dy));
-  orbContainer.style.left = `${nextLeft}px`;
-  orbContainer.style.top = `${nextTop}px`;
-  orbContainer.style.right = "auto";
-  orbContainer.style.bottom = "auto";
-});
-
-orbContainer.addEventListener("pointerleave", () => {
-  astrolabe.setPointerTilt(0, 0);
-});
-
-orbContainer.addEventListener("pointerup", (e) => {
-  if (!isDraggingOrb) return;
-  isDraggingOrb = false;
-  orbContainer.releasePointerCapture(e.pointerId);
-  updateIgnoreMouse();
-  if (!dragMoved) {
-    void toggleAwaken();
-  }
-});
-
 drawerToggleBtn.addEventListener("click", (e) => {
   e.stopPropagation();
   toggleDrawer();
@@ -1188,57 +857,9 @@ btnTestArray.addEventListener("click", () => {
 
 btnHideTray.addEventListener("click", () => {
   hideDrawer();
-  hoveredZones = 0;
+  orbInteraction.resetHoverZones();
   window.tianji.setIgnoreMouseEvents(true);
   window.tianji.hideOverlay();
-});
-
-// Subtle 3D tilt + paper sheen tracking on the Xuan-paper scroll
-let scrollInputFocused = false;
-scrollDrawer.addEventListener("focusin", (e) => {
-  const tag = (e.target as HTMLElement)?.tagName;
-  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") {
-    scrollInputFocused = true;
-    scrollDrawer.style.setProperty("--tilt-x", "0deg");
-    scrollDrawer.style.setProperty("--tilt-y", "0deg");
-  }
-});
-scrollDrawer.addEventListener("focusout", () => {
-  scrollInputFocused = false;
-});
-scrollStage.addEventListener("pointermove", (e) => {
-  if (scrollInputFocused) return;
-  const rect = scrollDrawer.getBoundingClientRect();
-  const px = (e.clientX - rect.left) / Math.max(1, rect.width);
-  const py = (e.clientY - rect.top) / Math.max(1, rect.height);
-  const rx = (0.5 - py) * 4.4;
-  const ry = (px - 0.5) * 4.4;
-  scrollDrawer.style.setProperty("--tilt-x", `${rx.toFixed(2)}deg`);
-  scrollDrawer.style.setProperty("--tilt-y", `${ry.toFixed(2)}deg`);
-  scrollDrawer.style.setProperty("--sheen-x", `${Math.round(px * 100)}%`);
-  scrollDrawer.style.setProperty("--sheen-y", `${Math.round(py * 100)}%`);
-});
-scrollStage.addEventListener("pointerleave", () => {
-  scrollDrawer.style.setProperty("--tilt-x", "0deg");
-  scrollDrawer.style.setProperty("--tilt-y", "0deg");
-});
-
-// Ink-bleed ripple micro-interaction on Guofeng buttons
-document.addEventListener("click", (e) => {
-  const btn = (e.target as HTMLElement)?.closest(
-    ".pill-btn, .tab-btn, .icon-btn, .send-btn"
-  ) as HTMLElement | null;
-  if (!btn || (btn as HTMLButtonElement).disabled) return;
-  const rect = btn.getBoundingClientRect();
-  const size = Math.max(rect.width, rect.height) * 0.9;
-  const ripple = document.createElement("span");
-  ripple.className = "ink-ripple";
-  ripple.style.width = `${size}px`;
-  ripple.style.height = `${size}px`;
-  ripple.style.left = `${e.clientX - rect.left - size / 2}px`;
-  ripple.style.top = `${e.clientY - rect.top - size / 2}px`;
-  btn.appendChild(ripple);
-  window.setTimeout(() => ripple.remove(), 600);
 });
 
 document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -1325,333 +946,6 @@ textInputForm.addEventListener("submit", async (e) => {
   await runProviderTextTurn(value);
 });
 
-selectLlmProvider.addEventListener("change", () => {
-  syncProviderVisibility(selectLlmProvider.value as LlmProvider);
-});
-
-btnRefreshLocalModels.addEventListener("click", () => {
-  void refreshLocalOllamaUi();
-});
-
-async function refreshMicDevices(): Promise<void> {
-  if (!selectMicDevice) return;
-  try {
-    const saved = currentConfig.micDeviceId || "";
-    selectMicDevice.innerHTML = "";
-    const defOpt = document.createElement("option");
-    defOpt.value = "";
-    defOpt.textContent = "Mặc định Windows";
-    selectMicDevice.appendChild(defOpt);
-    if (window.tianji.listAudioInputs) {
-      const nativeMics = await window.tianji.listAudioInputs();
-      for (const m of nativeMics) {
-        const opt = document.createElement("option");
-        opt.value = m.id;
-        opt.textContent = m.isDefault ? `${m.label} (mặc định)` : m.label;
-        selectMicDevice.appendChild(opt);
-      }
-    }
-    selectMicDevice.value = Array.from(selectMicDevice.options).some((o) => o.value === saved)
-      ? saved
-      : "";
-  } catch {
-    // Ignore enumeration errors
-  }
-}
-
-btnRefreshMics?.addEventListener("click", () => {
-  void refreshMicDevices();
-});
-void refreshMicDevices();
-
-// 1-click OpenAI-Compatible provider preset chips
-openaiPresetChips?.querySelectorAll<HTMLButtonElement>(".chip-btn").forEach((chip) => {
-  chip.addEventListener("click", () => {
-    const url = chip.dataset.url;
-    const model = chip.dataset.model;
-    if (url) inputOpenaiUrl.value = url;
-    if (model) inputOpenaiModel.value = model;
-    showNotice(`Đã điền mẫu ${chip.textContent} — nhập API Key (nếu cần) rồi nhấn Lưu Linh Thạch.`);
-  });
-});
-
-// Hardware profile & universal STT bootstrapper
-async function refreshHardwareProfile(): Promise<void> {
-  if (!hardwareProfileStatus) return;
-  try {
-    const [hw, sttStatus] = await Promise.all([
-      window.tianji.getHardwareProfile?.(),
-      window.tianji.getLocalSttStatus()
-    ]);
-    if (hw) {
-      const recLabel =
-        hw.recommendedStt === "accurate_turbo"
-          ? "CUDA Turbo + Zipformer"
-          : hw.recommendedStt === "zipformer_vi"
-          ? "Zipformer-30M-VI CPU (~46ms)"
-          : "Whisper CPU Small";
-      hardwareProfileStatus.textContent = `${hw.summary} · Gợi ý: ${recLabel}`;
-    }
-    if (btnInstallUniversalStt) {
-      if (sttStatus.available && sttStatus.vadAvailable) {
-        btnInstallUniversalStt.textContent = "Gói giọng nói phổ thông: Đã sẵn sàng ✓";
-        btnInstallUniversalStt.disabled = true;
-      } else {
-        btnInstallUniversalStt.textContent = "Tải gói giọng nói phổ thông (~45 MB · mọi PC)";
-        btnInstallUniversalStt.disabled = false;
-      }
-    }
-  } catch {
-    hardwareProfileStatus.textContent = "Chế độ tự thích ứng mọi cấu hình CPU/GPU.";
-  }
-}
-void refreshHardwareProfile();
-
-btnInstallUniversalStt?.addEventListener("click", async () => {
-  if (!window.tianji.installUniversalStt) return;
-  btnInstallUniversalStt.disabled = true;
-  btnInstallUniversalStt.textContent = "Đang tải gói phổ thông...";
-  try {
-    const res = await window.tianji.installUniversalStt();
-    showNotice(res.message);
-    void refreshHardwareProfile();
-  } catch (err) {
-    showNotice(err instanceof Error ? err.message : "Lỗi tải gói giọng nói phổ thông.");
-    btnInstallUniversalStt.disabled = false;
-    btnInstallUniversalStt.textContent = "Thử tải lại gói giọng nói phổ thông";
-  }
-});
-
-window.tianji.onSttInstallProgress?.((msg) => {
-  if (hardwareProfileStatus && msg) {
-    hardwareProfileStatus.textContent = msg;
-  }
-});
-
-// Anthropic Claude handlers
-btnClearAnthropicKey?.addEventListener("click", async () => {
-  const saved = await window.tianji.saveConfig({ clearAnthropicApiKey: true });
-  applyConfigToUi(saved);
-  showNotice("Đã xóa Anthropic API Key.");
-});
-
-btnTestAnthropic?.addEventListener("click", async () => {
-  const saved = await window.tianji.saveConfig({
-    llmProvider: "anthropic",
-    anthropicBaseUrl: inputAnthropicUrl?.value.trim() || "https://api.anthropic.com",
-    anthropicModel: inputAnthropicModel?.value.trim() || "claude-sonnet-4-5",
-    anthropicApiKey: inputAnthropicKey?.value.trim() || undefined,
-    anthropicSupportsVision: toggleAnthropicVision?.checked ?? true
-  });
-  if (inputAnthropicKey) inputAnthropicKey.value = "";
-  applyConfigToUi(saved);
-  btnTestAnthropic.disabled = true;
-  btnTestAnthropic.textContent = "Đang kiểm tra Claude...";
-  try {
-    const res = await window.tianji.testAnthropicConnection?.();
-    if (res) showNotice(res.message);
-  } catch (err) {
-    showNotice(err instanceof Error ? err.message : "Lỗi kiểm tra kết nối Claude.");
-  } finally {
-    btnTestAnthropic.disabled = false;
-    btnTestAnthropic.textContent = "Kiểm tra kết nối Claude";
-  }
-});
-
-selectAvatarMode?.addEventListener("change", async () => {
-  const mode = (selectAvatarMode.value as AvatarMode) || "maiden_25d";
-  applyAvatarMode(mode);
-  const saved = await window.tianji.saveConfig({ avatarMode: mode });
-  currentConfig = saved;
-});
-
-btnLoadVrm?.addEventListener("click", () => {
-  inputVrmFile?.click();
-});
-
-inputVrmFile?.addEventListener("change", async () => {
-  const file = inputVrmFile.files?.[0];
-  if (!file || !avatarStage) return;
-  try {
-    const name = await avatarStage.loadVrmFile(file);
-    if (vrmFileStatus) vrmFileStatus.textContent = name;
-    if (selectAvatarMode) selectAvatarMode.value = "vrm_3d";
-    applyAvatarMode("vrm_3d");
-    await window.tianji.saveConfig({ avatarMode: "vrm_3d" });
-    showNotice(`Đã nạp nhân vật 3D VRM: ${name}`);
-  } catch (err) {
-    showNotice(err instanceof Error ? err.message : "Không nạp được file .vrm.");
-  }
-});
-
-btnOpenExtension?.addEventListener("click", async () => {
-  try {
-    const res = await window.tianji.openExtensionFolder?.();
-    showNotice(res?.message || "Mở chrome://extensions → Load unpacked → chọn thư mục browser-extension.");
-  } catch (err) {
-    showNotice(err instanceof Error ? err.message : "Không mở được thư mục Extension.");
-  }
-});
-
-btnLaunchCdp.addEventListener("click", async () => {
-  btnLaunchCdp.disabled = true;
-  btnLaunchCdp.textContent = "Đang mở Chrome...";
-  try {
-    const res = await window.tianji.launchDebugBrowser();
-    showNotice(res.message);
-    void refreshMemoryCdpOverview();
-  } catch (err) {
-    showNotice(err instanceof Error ? err.message : "Không mở được Chrome Skydive.");
-  } finally {
-    btnLaunchCdp.disabled = false;
-    btnLaunchCdp.textContent = "Chrome CDP";
-  }
-});
-
-btnTestLocalOllama.addEventListener("click", async () => {
-  const saved = await window.tianji.saveConfig({
-    llmProvider: selectLlmProvider.value as LlmProvider,
-    localModel: selectLocalModel.value || "qwen2.5:3b",
-    localSupportsTools: toggleLocalTools.checked,
-    localSupportsVision: toggleLocalVision.checked
-  });
-  applyConfigToUi(saved);
-
-  btnTestLocalOllama.disabled = true;
-  btnTestLocalOllama.textContent = "Đang kiểm tra...";
-  try {
-    const res = await window.tianji.testLocalOllamaConnection();
-    localOllamaStatusEl.textContent = res.message;
-    showNotice(res.message);
-  } catch (err) {
-    showNotice(err instanceof Error ? err.message : "Lỗi kiểm tra Ollama cục bộ.");
-  } finally {
-    btnTestLocalOllama.disabled = false;
-    btnTestLocalOllama.textContent = "Kiểm tra kết nối PC (Ollama)";
-  }
-});
-
-btnClearOpenaiKey.addEventListener("click", async () => {
-  const saved = await window.tianji.saveConfig({ clearOpenaiApiKey: true });
-  applyConfigToUi(saved);
-  showNotice("Đã xóa OpenAI-Compatible API Key.");
-});
-
-btnTestOpenai.addEventListener("click", async () => {
-  const saved = await window.tianji.saveConfig({
-    llmProvider: selectLlmProvider.value as LlmProvider,
-    openaiBaseUrl: inputOpenaiUrl.value.trim(),
-    openaiModel: inputOpenaiModel.value.trim() || "qwen2.5:7b",
-    openaiApiKey: inputOpenaiKey.value.trim() || undefined,
-    openaiSupportsTools: toggleOpenaiTools.checked,
-    openaiSupportsVision: toggleOpenaiVision.checked
-  });
-  inputOpenaiKey.value = "";
-  applyConfigToUi(saved);
-
-  btnTestOpenai.disabled = true;
-  btnTestOpenai.textContent = "Đang kiểm tra...";
-  try {
-    const res = await window.tianji.testOpenAIConnection();
-    showNotice(res.message);
-  } catch (err) {
-    showNotice(err instanceof Error ? err.message : "Lỗi kiểm tra kết nối LLM.");
-  } finally {
-    btnTestOpenai.disabled = false;
-    btnTestOpenai.textContent = "Kiểm tra kết nối LLM";
-  }
-});
-
-toggleEtherealVoice.addEventListener("change", () => {
-  liveClient.setEtherealVoiceEffect(toggleEtherealVoice.checked);
-  ttsPlayer.setEtherealEffect(toggleEtherealVoice.checked);
-});
-
-btnPreviewVoice.addEventListener("click", () => {
-  const chosen = selectVoicePreset.value;
-  if (!isEdgeVoiceId(chosen)) {
-    showNotice("Giọng Gemini Live này chỉ nghe khi kết nối phiên Live API (cần quota gemini-live-1).");
-    return;
-  }
-  const style = selectVoiceStyle.value;
-  const sample =
-    style === "guofeng_zh"
-      ? "天机系统已就绪，请主人吩咐。"
-      : style === "guofeng_bilingual"
-      ? "天机在此 — Hệ thống Thiên Cơ đã sẵn sàng."
-      : inputReadyGreeting.value.trim() || DEFAULT_READY_GREETING;
-  ttsPlayer.stop();
-  void ttsPlayer.enqueue(sample, chosen);
-});
-
-btnSaveSettings.addEventListener("click", async () => {
-  const saved = await window.tianji.saveConfig({
-    llmProvider: selectLlmProvider.value as LlmProvider,
-    localModel: selectLocalModel.value || "qwen2.5:3b",
-    localSupportsTools: toggleLocalTools.checked,
-    localSupportsVision: toggleLocalVision.checked,
-    skydiveMode: selectSkydiveMode.value as SkydiveMode,
-    sttModel: selectSttModel.value as SttModelPref,
-    micDeviceId: selectMicDevice?.value ?? "",
-    neuralAudioFilter: toggleNeuralAudioFilter?.checked ?? true,
-    avatarMode: (selectAvatarMode?.value as AvatarMode) || "maiden_25d",
-    apiKey: inputApiKey.value.trim() || undefined,
-    geminiModel: inputGeminiModel?.value.trim() || "gemini-3.5-flash",
-    openaiBaseUrl: inputOpenaiUrl.value.trim(),
-    openaiModel: inputOpenaiModel.value.trim() || "qwen2.5:7b",
-    openaiApiKey: inputOpenaiKey.value.trim() || undefined,
-    openaiSupportsTools: toggleOpenaiTools.checked,
-    openaiSupportsVision: toggleOpenaiVision.checked,
-    anthropicBaseUrl: inputAnthropicUrl?.value.trim() || "https://api.anthropic.com",
-    anthropicModel: inputAnthropicModel?.value.trim() || "claude-sonnet-4-5",
-    anthropicApiKey: inputAnthropicKey?.value.trim() || undefined,
-    anthropicSupportsVision: toggleAnthropicVision?.checked ?? true,
-    voice: selectVoicePreset.value || "zh-CN-XiaoxiaoNeural",
-    voiceStyle: selectVoiceStyle.value as VoiceStyle,
-    etherealVoiceEffect: toggleEtherealVoice.checked,
-    thinkingLevel: selectThinking.value as ThinkingLevel,
-    screenVisionFpsMs: Number(inputVisionInterval.value) || 1500,
-    sfxEnabled: toggleSfx.checked,
-    confirmSensitiveActions: toggleConfirm.checked,
-    autoLaunch: toggleAutolaunch.checked,
-    startHidden: toggleStartHidden.checked,
-    wakeWordEnabled: toggleWakeWord.checked,
-    wakePhrases: parseWakePhrases(inputWakePhrases.value),
-    readyGreeting: inputReadyGreeting.value.trim() || DEFAULT_READY_GREETING,
-    autoGreetOnAwaken: toggleAutoGreet.checked,
-    autoSleepSeconds: Math.max(0, Math.min(600, Number(inputAutoSleep.value) || 0))
-  });
-  inputApiKey.value = "";
-  inputOpenaiKey.value = "";
-  if (inputAnthropicKey) inputAnthropicKey.value = "";
-  applyConfigToUi(saved);
-  const micChanged = wakeListener.configureAudio(
-    saved.micDeviceId || "",
-    saved.neuralAudioFilter ?? true
-  );
-  if (saved.wakeWordEnabled && currentState === "dormant" && !isKilledState) {
-    if (micChanged && wakeListener.isRunning()) {
-      wakeListener.pause();
-    }
-    void wakeListener.resume(saved.wakePhrases);
-  } else if (!saved.wakeWordEnabled) {
-    wakeListener.pause();
-    updateDormantPillLabel();
-  }
-  sfx.playActionPulse();
-  showNotice("Đã lưu cấu hình Linh Thạch.");
-});
-
-btnClearKey.addEventListener("click", async () => {
-  const saved = await window.tianji.saveConfig({ clearApiKey: true });
-  applyConfigToUi(saved);
-  showNotice("Đã xóa API Key lưu cục bộ.");
-});
-
-btnQuitApp.addEventListener("click", () => {
-  window.tianji.quit();
-});
-
 // Confirmation Seal Modal handlers
 function resolveConfirm(approved: boolean): void {
   if (!activeConfirmId) return;
@@ -1711,7 +1005,7 @@ window.tianji.onOpenDrawer(() => {
 window.tianji.onBackgroundBoot((isBg) => {
   if (isBg) {
     hideDrawer();
-    hoveredZones = 0;
+    orbInteraction.resetHoverZones();
     window.tianji.setIgnoreMouseEvents(true);
   }
 });
@@ -1725,7 +1019,7 @@ window.tianji.onConfigUpdated((cfg) => {
       ? `Đã chuyển sang OpenAI-Compatible (${cfg.openaiModel})`
       : cfg.llmProvider === "anthropic"
       ? `Đã chuyển sang Anthropic Claude (${cfg.anthropicModel || "claude-sonnet-4-5"})`
-      : `Đã chuyển sang Gemini API (${cfg.geminiModel || "gemini-3.5-flash"})`
+      : `Đã chuyển sang Gemini API (${cfg.geminiModel || "gemini-2.5-flash"})`
   );
 });
 

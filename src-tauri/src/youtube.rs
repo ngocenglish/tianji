@@ -51,12 +51,9 @@ pub async fn search_youtube(query: &str, max_results: usize) -> Result<Vec<YouTu
     }
     let encoded = urlencoding::encode(clean);
     let url = format!("https://www.youtube.com/results?search_query={encoded}&hl=vi");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let html = client
+    let html = crate::util::http_client()
         .get(&url)
+        .timeout(Duration::from_secs(10))
         .header(
             "User-Agent",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",

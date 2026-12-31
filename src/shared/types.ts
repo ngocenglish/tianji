@@ -17,6 +17,7 @@ export type SkydiveMode = "auto" | "gemini_vision" | "local_vision" | "off";
 
 export type SttModelPref =
   | "auto"
+  | "tinyasr_vi"
   | "zipformer_vi"
   | "fast_small"
   | "accurate_turbo"
@@ -229,14 +230,6 @@ export interface LocalSttStatus {
   message: string;
 }
 
-export interface VadChunkResult {
-  available: boolean;
-  inSpeech: boolean;
-  vadProb: number;
-  denoisedRms: number;
-  segmentPcm16Base64?: string;
-}
-
 export interface AudioInputDevice {
   id: string;
   label: string;
@@ -248,11 +241,6 @@ export interface SttUtteranceEvent {
   text: string;
   engine: string;
   sttMs: number;
-}
-
-export interface LocalSttResult {
-  text: string;
-  engine: string;
 }
 
 export interface TextCommandFallbackResult {
@@ -279,8 +267,6 @@ export interface TianjiBridge {
   getLocalOllamaStatus(): Promise<LocalOllamaStatus>;
   testLocalOllamaConnection(): Promise<OpenAITestResult>;
   getLocalSttStatus(): Promise<LocalSttStatus>;
-  pushAudioVadFrame?(samples: Float32Array, mode: "wake" | "command"): Promise<VadChunkResult>;
-  resetAudioVad?(mode: "wake" | "command"): Promise<void>;
   listAudioInputs?(): Promise<AudioInputDevice[]>;
   startNativeAudio?(mode: "off" | "wake" | "command" | "ptt", deviceName?: string): Promise<void>;
   stopNativeAudio?(): Promise<void>;
@@ -290,11 +276,6 @@ export interface TianjiBridge {
   restoreMedia?(resume: boolean): Promise<void>;
   onAudioAmplitude?(callback: (level: number) => void): () => void;
   onSttUtterance?(callback: (ev: SttUtteranceEvent) => void): () => void;
-  transcribeLocalAudio(
-    samples: Float32Array,
-    mode: "wake" | "command",
-    wakePhrases: string[]
-  ): Promise<LocalSttResult>;
   getTelemetrySummary(): Promise<TelemetrySummary>;
   getMemoryOverview(): Promise<MemoryOverview>;
   launchDebugBrowser(): Promise<{ ok: boolean; message: string }>;

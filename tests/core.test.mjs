@@ -39,6 +39,15 @@ test("wakeMatcher matches 'Tiểu Cơ', 'Tiểu Linh', legacy phrases, and phone
   const shot3 = matchWakePhrase("Tiểu Cơ ơi", DEFAULT_WAKE_PHRASES);
   assert.equal(shot3.matched, true);
   assert.equal(shot3.remainder, undefined);
+
+  // TinyASR punctuated/capitalized one-shot commands
+  const shot4 = matchWakePhrase("Tiểu Cơ, mở Chrome.", DEFAULT_WAKE_PHRASES);
+  assert.equal(shot4.matched, true);
+  assert.equal(shot4.remainder, "mở Chrome.");
+
+  const shot5 = matchWakePhrase("Tiểu Linh ơi, chuyển bài tiếp theo!", DEFAULT_WAKE_PHRASES);
+  assert.equal(shot5.matched, true);
+  assert.equal(shot5.remainder, "chuyển bài tiếp theo!");
 });
 
 test("replyParser separates Chinese spoken text and Vietnamese subtitle cleanly", () => {
@@ -77,4 +86,14 @@ test("skydiveRouter routes visual/GUI commands cleanly", () => {
   assert.equal(shouldUseSkydiveVision("trên màn hình đang mở gì", false, "auto"), true);
   assert.equal(shouldUseSkydiveVision("mở bài Lạc Trôi trên YouTube", false, "auto"), false);
   assert.equal(shouldUseSkydiveVision("bấm vào nút Đăng nhập", true, "off"), false);
+});
+
+test("replyParser handles CJK detection and empty/plain Vietnamese responses", () => {
+  const plain = splitZhAndVi("Đã mở Chrome giúp chủ nhân.");
+  assert.equal(plain.spokenZh, "Đã mở Chrome giúp chủ nhân.");
+  assert.equal(plain.viSubtitle, undefined);
+
+  const thinkStripped = splitZhAndVi("<think>reasoning</think>谨遵主命。 ||VI|| Tuân lệnh.");
+  assert.equal(thinkStripped.spokenZh, "谨遵主命。");
+  assert.equal(thinkStripped.viSubtitle, "Tuân lệnh.");
 });

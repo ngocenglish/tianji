@@ -26,7 +26,7 @@ export function splitZhAndVi(raw: string): {
   spokenZh: string;
   viSubtitle?: string;
 } {
-  const trimmed = raw.trim();
+  const trimmed = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
   if (!trimmed) {
     return { spokenZh: "" };
   }

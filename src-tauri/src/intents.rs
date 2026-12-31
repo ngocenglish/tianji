@@ -713,4 +713,65 @@ mod tests {
         assert_eq!(parse_fast_intent("Tạm biệt"), None);
         assert_eq!(parse_fast_intent("Pa-ta-pa-ta-pă-mở"), None);
     }
+
+    #[test]
+    fn test_vietnamese_agent_eval_suite() {
+        use crate::llm::prompt::{requires_tool_action, should_include_clipboard, should_use_vision};
+        use crate::stt::{normalize_vn_tech_terms, sanitize_stt_text};
+
+        // 1. TinyASR punctuated/capitalized outputs -> deterministic Tier-1 intents
+        let tier1_cases = vec![
+            ("Mở bài Có Mình Và Ta remix.", FastIntent::PlayYoutube { query: "Có Mình Và Ta remix".into() }),
+            ("Mở nhạc Lạc Trôi giúp tôi.", FastIntent::PlayYoutube { query: "Lạc Trôi".into() }),
+            ("Đóng tab YouTube.", FastIntent::BrowserTab { action: "close_tab".into(), target: "YouTube".into() }),
+            ("Chuyển sang tab Google.", FastIntent::BrowserTab { action: "switch_tab".into(), target: "Google".into() }),
+            ("Tăng âm lượng!", FastIntent::SetVolume { action: "up".into(), steps: 4, level: None }),
+            ("Đặt âm lượng 60.", FastIntent::SetVolume { action: "set".into(), steps: 3, level: Some(60) }),
+            ("Mấy giờ rồi?", FastIntent::TellTime),
+            ("Hôm nay thứ mấy?", FastIntent::TellTime),
+            ("Thu gọn tất cả cửa sổ.", FastIntent::ShowDesktop),
+            ("Kiểm tra RAM.", FastIntent::SystemInfo),
+            ("Mở Chrome.", FastIntent::OpenApp { app_name: "Chrome".into() }),
+            ("Bật VS Code!", FastIntent::OpenApp { app_name: "VS Code".into() }),
+        ];
+        for (utterance, expected) in tier1_cases {
+            assert_eq!(parse_fast_intent(utterance), Some(expected), "Failed eval for: {utterance}");
+        }
+
+        // 2. Phonetic ASR slips healed then routed cleanly
+        let healed_chrome = normalize_vn_tech_terms(&sanitize_stt_text("mở cờ rôm"));
+        assert_eq!(
+            parse_fast_intent(&healed_chrome),
+            Some(FastIntent::OpenApp { app_name: "Chrome".into() })
+        );
+        let healed_next = normalize_vn_tech_terms(&sanitize_stt_text("nếch bài trên du túp"));
+        assert_eq!(
+            parse_fast_intent(&healed_next),
+            Some(FastIntent::MediaControl { action: "next_track".into() })
+        );
+        let healed_vscode = normalize_vn_tech_terms(&sanitize_stt_text("mở vê ét cốt"));
+        assert_eq!(
+            parse_fast_intent(&healed_vscode),
+            Some(FastIntent::OpenApp { app_name: "VS Code".into() })
+        );
+
+        // 3. Multi-clause / generative / visual / clipboard requests MUST escalate to Tier-2 LLM
+        let escalate_cases = [
+            "Mở Chrome rồi tra thời tiết Hà Nội.",
+            "Tóm tắt đoạn vừa copy giúp tôi.",
+            "Viết script Python dọn các file cũ trên Desktop.",
+            "Nhìn xem trên màn hình đang mở gì.",
+            "Bấm vào nút Đăng nhập trên trang web.",
+            "Giải thích giúp tôi lỗi Rust này.",
+        ];
+        for q in escalate_cases {
+            assert_eq!(parse_fast_intent(q), None, "Should escalate to Tier-2 LLM: {q}");
+        }
+
+        assert!(should_include_clipboard("Tóm tắt đoạn vừa copy giúp tôi."));
+        assert!(should_use_vision("Bấm vào nút Đăng nhập trên trang web.", false, "auto"));
+        assert!(!should_use_vision("Mở bài Lạc Trôi", false, "auto"));
+        assert!(!requires_tool_action("Cảm ơn nhé."));
+        assert!(!requires_tool_action("Tạm biệt."));
+    }
 }

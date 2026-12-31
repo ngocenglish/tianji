@@ -1,4 +1,4 @@
-import { GoogleGenAI, InteractionWebRTCTransport } from "@google/genai";
+import type { GoogleGenAI, InteractionWebRTCTransport } from "@google/genai";
 import type { AssistantState, VoiceStyle } from "../shared/types";
 
 export interface TranscriptEntry {
@@ -197,6 +197,8 @@ export class TianjiLiveClient {
       });
 
       this.setupAmplitudeMeter(this.mediaStream);
+
+      const { GoogleGenAI, InteractionWebRTCTransport } = await import("@google/genai");
 
       this.clientAi = new GoogleGenAI({
         apiKey: creds.authToken,
