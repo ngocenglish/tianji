@@ -105,6 +105,10 @@ export interface TianjiConfig {
   maskedAnthropicApiKey?: string;
   anthropicModel?: string;
   anthropicSupportsVision?: boolean;
+  grounderBaseUrl?: string;
+  hasGrounderApiKey?: boolean;
+  maskedGrounderApiKey?: string;
+  grounderModel?: string;
   voice: string;
   voiceStyle: VoiceStyle;
   etherealVoiceEffect: boolean;
@@ -146,6 +150,10 @@ export interface TianjiConfigUpdate {
   clearAnthropicApiKey?: boolean;
   anthropicModel?: string;
   anthropicSupportsVision?: boolean;
+  grounderBaseUrl?: string;
+  grounderApiKey?: string;
+  clearGrounderApiKey?: boolean;
+  grounderModel?: string;
   voice?: string;
   voiceStyle?: VoiceStyle;
   etherealVoiceEffect?: boolean;

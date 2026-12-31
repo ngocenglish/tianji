@@ -33,6 +33,22 @@ pub enum FastIntent {
     OpenApp {
         app_name: String,
     },
+    OpenUrl {
+        url: String,
+        label: String,
+    },
+    WindowControl {
+        action: String,
+        target: String,
+    },
+    KeyboardShortcut {
+        keys: String,
+        label_vi: String,
+        label_zh: String,
+    },
+    MouseScroll {
+        delta: i32,
+    },
     SystemInfo,
     ShowDesktop,
 }
@@ -43,15 +59,33 @@ fn map_known_app(norm: &str) -> Option<&'static str> {
         "edge" | "microsoft edge" => Some("Edge"),
         "notepad" | "ghi chu" => Some("Notepad"),
         "vscode" | "vs code" | "code" | "visual studio code" => Some("VS Code"),
+        "cursor" => Some("Cursor"),
+        "terminal" | "windows terminal" | "wt" => Some("Terminal"),
+        "powershell" => Some("PowerShell"),
+        "cmd" | "command prompt" => Some("CMD"),
         "calc" | "calculator" | "may tinh" => Some("Calculator"),
         "explorer" | "file explorer" | "my computer" | "thu muc" => Some("Explorer"),
+        "downloads" | "tai xuong" | "thu muc tai xuong" => Some("Downloads"),
+        "desktop" => Some("Desktop"),
+        "documents" | "tai lieu" | "thu muc tai lieu" => Some("Documents"),
         "settings" | "cai dat" => Some("Settings"),
+        "control panel" | "bang dieu khien" => Some("Control Panel"),
+        "snipping tool" | "cong cu chup man hinh" => Some("Snipping Tool"),
         "spotify" => Some("Spotify"),
         "discord" => Some("Discord"),
         "zalo" => Some("Zalo"),
+        "telegram" => Some("Telegram"),
+        "messenger" => Some("Messenger"),
+        "teams" | "microsoft teams" => Some("Teams"),
+        "notion" => Some("Notion"),
+        "obsidian" => Some("Obsidian"),
         "capcut" => Some("CapCut"),
+        "steam" => Some("Steam"),
+        "photoshop" => Some("Photoshop"),
         "word" => Some("Word"),
         "excel" => Some("Excel"),
+        "powerpoint" => Some("PowerPoint"),
+        "outlook" => Some("Outlook"),
         "paint" => Some("Paint"),
         "task manager" | "taskmgr" => Some("Task Manager"),
         "lien minh" | "lien minh huyen thoai" | "lol" | "league of legends" => {
@@ -331,8 +365,36 @@ pub fn parse_fast_intent(raw_text: &str) -> Option<FastIntent> {
             target: String::new(),
         });
     }
+    if matches!(norm.as_str(), "quay lai trang truoc" | "quay lai trang" | "lui trang" | "browser back") {
+        return Some(FastIntent::BrowserTab {
+            action: "back".into(),
+            target: String::new(),
+        });
+    }
+    if matches!(norm.as_str(), "tien toi trang sau" | "trang sau" | "browser forward") {
+        return Some(FastIntent::BrowserTab {
+            action: "forward".into(),
+            target: String::new(),
+        });
+    }
 
-    // 6. Direct App Launch
+    // 5b. Direct popular websites (only exact "mở/vào <site>")
+    if let Some((url, label)) = match norm.as_str() {
+        "mo google" | "vao google" => Some(("https://www.google.com", "Google")),
+        "mo youtube" | "vao youtube" => Some(("https://www.youtube.com", "YouTube")),
+        "mo facebook" | "vao facebook" => Some(("https://www.facebook.com", "Facebook")),
+        "mo gmail" | "vao gmail" => Some(("https://mail.google.com", "Gmail")),
+        "mo github" | "vao github" => Some(("https://github.com", "GitHub")),
+        "mo chatgpt" | "vao chatgpt" => Some(("https://chat.openai.com", "ChatGPT")),
+        _ => None,
+    } {
+        return Some(FastIntent::OpenUrl {
+            url: url.into(),
+            label: label.into(),
+        });
+    }
+
+    // 6. Direct App / Folder Launch
     if let Some(app_tail) = strip_normalized_prefix(trimmed, &["mo ung dung", "khoi dong", "mo", "bat"]) {
         let cleaned_app = app_tail
             .trim_end_matches(" giúp tôi")
@@ -344,6 +406,108 @@ pub fn parse_fast_intent(raw_text: &str) -> Option<FastIntent> {
                 app_name: canonical.to_string(),
             });
         }
+    }
+
+    // 6b. Window Management (maximize / minimize / snap / switch / close non-tab windows)
+    if norm.contains("chia doi man hinh trai")
+        || norm.contains("chia cua so sang trai")
+        || norm == "snap left"
+    {
+        return Some(FastIntent::WindowControl {
+            action: "snap_left".into(),
+            target: String::new(),
+        });
+    }
+    if norm.contains("chia doi man hinh phai")
+        || norm.contains("chia cua so sang phai")
+        || norm == "snap right"
+    {
+        return Some(FastIntent::WindowControl {
+            action: "snap_right".into(),
+            target: String::new(),
+        });
+    }
+    if let Some(target) = strip_normalized_prefix(trimmed, &["phong to cua so", "phong to"]) {
+        let t_norm = normalize_vn(&target);
+        let resolved = if matches!(t_norm.as_str(), "" | "nay" | "hien tai" | "man hinh") {
+            String::new()
+        } else {
+            target
+        };
+        return Some(FastIntent::WindowControl {
+            action: "maximize".into(),
+            target: resolved,
+        });
+    }
+    if let Some(target) = strip_normalized_prefix(trimmed, &["thu nho cua so", "thu nho"]) {
+        let t_norm = normalize_vn(&target);
+        let resolved = if matches!(t_norm.as_str(), "" | "nay" | "hien tai") {
+            String::new()
+        } else {
+            target
+        };
+        return Some(FastIntent::WindowControl {
+            action: "minimize".into(),
+            target: resolved,
+        });
+    }
+    if let Some(target) = strip_normalized_prefix(trimmed, &["chuyen sang cua so", "chuyen sang app", "focus"]) {
+        if !target.is_empty() {
+            return Some(FastIntent::WindowControl {
+                action: "focus".into(),
+                target,
+            });
+        }
+    } else if !norm.starts_with("chuyen sang tab") {
+        if let Some(target) = strip_normalized_prefix(trimmed, &["chuyen sang"]) {
+            if let Some(canonical) = map_known_app(&normalize_vn(&target)) {
+                return Some(FastIntent::WindowControl {
+                    action: "focus".into(),
+                    target: canonical.into(),
+                });
+            }
+        }
+    }
+    if let Some(target) = strip_normalized_prefix(trimmed, &["dong cua so", "tat ung dung", "dong ung dung"]) {
+        let resolved = if matches!(normalize_vn(&target).as_str(), "" | "nay" | "hien tai") {
+            String::new()
+        } else {
+            target
+        };
+        return Some(FastIntent::WindowControl {
+            action: "close".into(),
+            target: resolved,
+        });
+    }
+
+    // 6c. Scroll & Common OS Shortcuts
+    if matches!(norm.as_str(), "cuon xuong" | "keo xuong" | "luot xuong" | "scroll down") {
+        return Some(FastIntent::MouseScroll { delta: -600 });
+    }
+    if matches!(norm.as_str(), "cuon len" | "keo len" | "luot len" | "scroll up") {
+        return Some(FastIntent::MouseScroll { delta: 600 });
+    }
+    if let Some((keys, label_vi, label_zh)) = match norm.as_str() {
+        "chuyen cua so" | "doi cua so" | "alt tab" => {
+            Some(("alt+tab", "Đã chuyển sang cửa sổ khác.", "谨遵主命，已切换窗口。"))
+        }
+        "sao chep" | "copy" => Some(("ctrl+c", "Đã sao chép (Ctrl+C).", "已复制。")),
+        "dan" | "paste" => Some(("ctrl+v", "Đã dán (Ctrl+V).", "已粘贴。")),
+        "hoan tac" | "undo" => Some(("ctrl+z", "Đã hoàn tác (Ctrl+Z).", "已撤销。")),
+        "chon tat ca" | "select all" => Some(("ctrl+a", "Đã chọn tất cả (Ctrl+A).", "已全选。")),
+        "luu lai" | "luu file" => Some(("ctrl+s", "Đã lưu (Ctrl+S).", "已保存。")),
+        "chup anh man hinh" | "chup man hinh" => Some((
+            "win+shift+s",
+            "Đã mở công cụ chụp ảnh màn hình.",
+            "已开启截图工具。",
+        )),
+        _ => None,
+    } {
+        return Some(FastIntent::KeyboardShortcut {
+            keys: keys.into(),
+            label_vi: label_vi.into(),
+            label_zh: label_zh.into(),
+        });
     }
 
     // 7. Desktop / System Info
@@ -598,6 +762,125 @@ pub async fn try_execute_fast_intent(
             })
         }
 
+        FastIntent::OpenUrl { url, label } => {
+            let res = execute_tool(
+                app,
+                tool_ctx,
+                cfg.confirm_sensitive_actions,
+                "browser_navigate",
+                &json!({ "url": url, "new_tab": true }),
+            )
+            .await;
+            if !res.ok {
+                return None;
+            }
+            let (reply, vi_subtitle) = format_reply(
+                cfg,
+                "谨遵主命，已为您打开网页。",
+                &format!("Đã mở {label}."),
+            );
+            Some(TextCommandFallbackResult {
+                reply,
+                vi_subtitle,
+                tools_executed: vec!["browser_navigate".into()],
+                emotion: Some("happy".into()),
+                already_spoken: false,
+            })
+        }
+
+        FastIntent::WindowControl { action, target } => {
+            let args = json!({ "action": action, "target": target });
+            let res = execute_tool(
+                app,
+                tool_ctx,
+                cfg.confirm_sensitive_actions,
+                "manage_window",
+                &args,
+            )
+            .await;
+            if !res.ok {
+                let err = res.error.unwrap_or_else(|| "Không thao tác được cửa sổ.".into());
+                let (reply, vi_subtitle) = format_reply(cfg, "禀主人，未能操作窗口。", &err);
+                return Some(TextCommandFallbackResult {
+                    reply,
+                    vi_subtitle,
+                    tools_executed: vec!["manage_window".into()],
+                    emotion: Some("curious".into()),
+                    already_spoken: false,
+                });
+            }
+            let (zh, vi) = match action.as_str() {
+                "maximize" => ("谨遵主命，已最大化窗口。", "Đã phóng to cửa sổ."),
+                "minimize" => ("谨遵主命，已最小化窗口。", "Đã thu nhỏ cửa sổ."),
+                "snap_left" => ("已将窗口贴靠左侧。", "Đã chia cửa sổ sang nửa trái."),
+                "snap_right" => ("已将窗口贴靠右侧。", "Đã chia cửa sổ sang nửa phải."),
+                "focus" => ("谨遵主命，已切换窗口。", "Đã chuyển sang cửa sổ yêu cầu."),
+                "close" => ("谨遵主命，已关闭窗口。", "Đã đóng cửa sổ."),
+                _ => ("谨遵主命，已执行完毕。", "Đã điều chỉnh cửa sổ."),
+            };
+            let (reply, vi_subtitle) = format_reply(cfg, zh, vi);
+            Some(TextCommandFallbackResult {
+                reply,
+                vi_subtitle,
+                tools_executed: vec!["manage_window".into()],
+                emotion: Some("focused".into()),
+                already_spoken: false,
+            })
+        }
+
+        FastIntent::KeyboardShortcut {
+            keys,
+            label_vi,
+            label_zh,
+        } => {
+            let res = execute_tool(
+                app,
+                tool_ctx,
+                cfg.confirm_sensitive_actions,
+                "keyboard_action",
+                &json!({ "action": "press_keys", "keys": keys }),
+            )
+            .await;
+            if !res.ok {
+                return None;
+            }
+            let (reply, vi_subtitle) = format_reply(cfg, &label_zh, &label_vi);
+            Some(TextCommandFallbackResult {
+                reply,
+                vi_subtitle,
+                tools_executed: vec!["keyboard_action".into()],
+                emotion: Some("focused".into()),
+                already_spoken: false,
+            })
+        }
+
+        FastIntent::MouseScroll { delta } => {
+            let res = execute_tool(
+                app,
+                tool_ctx,
+                cfg.confirm_sensitive_actions,
+                "mouse_action",
+                &json!({ "action": "scroll", "delta": delta }),
+            )
+            .await;
+            if !res.ok {
+                return None;
+            }
+            let (zh, vi) = if delta < 0 {
+                ("已向下滚动。", "Đã cuộn xuống.")
+            } else {
+                ("已向上滚动。", "Đã cuộn lên.")
+            };
+            let (reply, vi_subtitle) = format_reply(cfg, zh, vi);
+            Some(TextCommandFallbackResult {
+                reply,
+                vi_subtitle,
+                tools_executed: vec!["mouse_action".into()],
+                emotion: Some("focused".into()),
+                already_spoken: false,
+            })
+        }
+
         FastIntent::ShowDesktop => {
             let res = execute_tool(
                 app,
@@ -733,6 +1016,19 @@ mod tests {
             ("Kiểm tra RAM.", FastIntent::SystemInfo),
             ("Mở Chrome.", FastIntent::OpenApp { app_name: "Chrome".into() }),
             ("Bật VS Code!", FastIntent::OpenApp { app_name: "VS Code".into() }),
+            ("Mở Zalo", FastIntent::OpenApp { app_name: "Zalo".into() }),
+            ("Mở thư mục tải xuống", FastIntent::OpenApp { app_name: "Downloads".into() }),
+            ("Mở Google", FastIntent::OpenUrl { url: "https://www.google.com".into(), label: "Google".into() }),
+            ("Phóng to cửa sổ này", FastIntent::WindowControl { action: "maximize".into(), target: String::new() }),
+            ("Thu nhỏ trình duyệt", FastIntent::WindowControl { action: "minimize".into(), target: "trình duyệt".into() }),
+            ("Chia đôi màn hình trái", FastIntent::WindowControl { action: "snap_left".into(), target: String::new() }),
+            ("Chuyển sang VS Code", FastIntent::WindowControl { action: "focus".into(), target: "VS Code".into() }),
+            ("Cuộn xuống", FastIntent::MouseScroll { delta: -600 }),
+            ("Chụp ảnh màn hình", FastIntent::KeyboardShortcut {
+                keys: "win+shift+s".into(),
+                label_vi: "Đã mở công cụ chụp ảnh màn hình.".into(),
+                label_zh: "已开启截图工具。".into(),
+            }),
         ];
         for (utterance, expected) in tier1_cases {
             assert_eq!(parse_fast_intent(utterance), Some(expected), "Failed eval for: {utterance}");

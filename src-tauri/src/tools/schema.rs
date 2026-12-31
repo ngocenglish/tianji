@@ -120,33 +120,92 @@ pub fn all_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "capture_screen_context",
-            "description": "Chụp ảnh màn hình kèm đánh số Set-of-Mark ([1], [2]...) các nút/ô nhập liệu để điều khiển GUI.",
-            "parameters": { "type": "object", "properties": {} }
-        }),
-        json!({
-            "name": "click_element",
-            "description": "Bấm vào phần tử Set-of-Mark theo ID từ lần capture_screen_context gần nhất.",
+            "name": "desktop_snapshot",
+            "description": "Đọc cây giao diện Windows UIA (không chụp ảnh, tiết kiệm token, độ trễ ~20ms) theo phong cách Vercel agent-desktop. Trả về snapshotId và các phần tử có ref_id (@s1:e4) + actions (invoke/set_value/toggle).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "number" },
-                    "double_click": { "type": "boolean" }
-                },
-                "required": ["id"]
+                    "target_window": { "type": "string", "description": "Từ khóa cửa sổ cần quét (bỏ trống = cửa sổ đang mở hiện tại)" }
+                }
+            }
+        }),
+        json!({
+            "name": "capture_screen_context",
+            "description": "Chụp ảnh màn hình kèm đánh số Set-of-Mark ([1], [2]...) các nút/ô nhập liệu để điều khiển GUI. Có thể truyền target_window để focus trước cửa sổ cần thao tác.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_window": { "type": "string", "description": "Từ khóa cửa sổ cần đưa lên trước rồi mới chụp & quét UIA (tùy chọn)" }
+                }
+            }
+        }),
+        json!({
+            "name": "click_element",
+            "description": "Bấm phần tử UIA theo ref_id (VD '@s1:e4') hoặc id. Mặc định thực thi nền qua UIA Pattern (không cướp chuột); đặt headed=true nếu cần bấm chuột vật lý.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ref_id": { "type": "string", "description": "Mã định danh từ snapshot gần nhất (VD '@s1:e4')" },
+                    "id": { "type": "number", "description": "Số thứ tự phần tử (nếu không truyền ref_id)" },
+                    "double_click": { "type": "boolean" },
+                    "button": { "type": "string", "enum": ["left", "right"] },
+                    "headed": { "type": "boolean", "description": "true để buộc di chuyển & bấm chuột vật lý" }
+                }
             }
         }),
         json!({
             "name": "type_into_element",
-            "description": "Gõ văn bản (hỗ trợ đầy đủ tiếng Việt/Trung) vào phần tử Set-of-Mark theo ID hoặc vị trí con trỏ hiện tại.",
+            "description": "Gõ văn bản (hỗ trợ đầy đủ tiếng Việt/Trung) vào phần tử UIA theo ref_id/id hoặc vị trí con trỏ hiện tại. Ưu tiên set_value nền khi không cần nhấn Enter.",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "ref_id": { "type": "string", "description": "Mã định danh từ snapshot gần nhất (VD '@s1:e4')" },
                     "id": { "type": "number" },
                     "text": { "type": "string" },
-                    "press_enter": { "type": "boolean" }
+                    "press_enter": { "type": "boolean" },
+                    "clear_first": { "type": "boolean", "description": "Xóa sạch nội dung ô nhập (Ctrl+A + Backspace) trước khi gõ" },
+                    "headed": { "type": "boolean" }
                 },
                 "required": ["text"]
+            }
+        }),
+        json!({
+            "name": "visual_click",
+            "description": "Dùng Cloud Visual Grounder (UI-TARS-1.5 / Qwen-VL / Gemini) để định vị chính xác và bấm vào nút/icon/canvas/game mà cây UIA không nhìn thấy.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_description": { "type": "string", "description": "Mô tả rõ ràng nút/biểu tượng cần bấm (màu sắc, chữ, vị trí trên màn hình)" },
+                    "target_window": { "type": "string" },
+                    "double_click": { "type": "boolean" },
+                    "button": { "type": "string", "enum": ["left", "right"] }
+                },
+                "required": ["target_description"]
+            }
+        }),
+        json!({
+            "name": "visual_type",
+            "description": "Dùng Cloud Visual Grounder để tìm ô nhập liệu trên app đồ họa/canvas, bấm vào đó và gõ văn bản.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_description": { "type": "string", "description": "Mô tả ô nhập liệu cần gõ vào" },
+                    "text": { "type": "string" },
+                    "target_window": { "type": "string" },
+                    "press_enter": { "type": "boolean" },
+                    "clear_first": { "type": "boolean" }
+                },
+                "required": ["target_description", "text"]
+            }
+        }),
+        json!({
+            "name": "wait_ms",
+            "description": "Chờ cửa sổ hoặc trang web phản hồi xong rồi mới bước tiếp (100..5000 ms).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "duration_ms": { "type": "number", "description": "Số milli-giây chờ (100..5000, mặc định 500)" }
+                }
             }
         }),
         json!({
@@ -165,13 +224,15 @@ pub fn all_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "mouse_action",
-            "description": "Di chuyển/bấm/cuộn chuột ở tọa độ chuẩn hóa 0..1000.",
+            "description": "Di chuyển/bấm/kéo-thả/cuộn chuột ở tọa độ chuẩn hóa 0..1000.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["move", "click", "double_click", "right_click", "scroll"] },
+                    "action": { "type": "string", "enum": ["move", "click", "double_click", "right_click", "drag", "scroll"] },
                     "x": { "type": "number" },
                     "y": { "type": "number" },
+                    "to_x": { "type": "number", "description": "Tọa độ X đích (0..1000) khi action=drag" },
+                    "to_y": { "type": "number", "description": "Tọa độ Y đích (0..1000) khi action=drag" },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
                     "delta": { "type": "number" }
                 },
@@ -337,12 +398,25 @@ pub fn core_tool_definitions() -> Vec<Value> {
         "play_youtube",
         "media_control",
         "browser_tab_action",
+        "browser_navigate",
+        "browser_read_page",
+        "browser_click",
+        "browser_type",
         "manage_window",
         "set_volume",
+        "clipboard_tool",
         "run_code",
         "file_ops",
         "search_files",
+        "desktop_snapshot",
         "capture_screen_context",
+        "click_element",
+        "type_into_element",
+        "visual_click",
+        "visual_type",
+        "mouse_action",
+        "keyboard_action",
+        "wait_ms",
         "remember_fact",
     ];
     all_tool_definitions()
@@ -442,9 +516,9 @@ mod tests {
         assert!(!is_compact_model("gpt-4o"));
         assert!(!is_compact_model("claude-sonnet-4-5"));
 
-        assert_eq!(core_tool_definitions().len(), 12);
-        assert_eq!(tool_definitions_for_model("qwen2.5:3b").len(), 12);
-        assert!(tool_definitions_for_model("gpt-4o").len() >= 20);
+        assert_eq!(core_tool_definitions().len(), 25);
+        assert_eq!(tool_definitions_for_model("qwen2.5:3b").len(), 25);
+        assert!(tool_definitions_for_model("gpt-4o").len() >= 28);
 
         let a_tools = to_anthropic_tools("claude-sonnet-4-5");
         assert!(!a_tools.is_empty());

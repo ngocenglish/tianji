@@ -573,9 +573,39 @@ fn spawn_hit_test_loop(app: AppHandle, hit_test: Arc<Mutex<HitTestState>>) {
     });
 }
 
+fn spawn_double_esc_watcher(app: AppHandle, safety: Arc<SafetyController>) {
+    #[cfg(windows)]
+    std::thread::spawn(move || {
+        use std::time::Instant;
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        let mut was_down = false;
+        let mut last_press: Option<Instant> = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(25));
+            let is_down = unsafe { (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0 };
+            if is_down && !was_down {
+                let now = Instant::now();
+                let is_double = last_press
+                    .map(|prev| now.duration_since(prev) <= Duration::from_millis(550))
+                    .unwrap_or(false);
+                last_press = Some(now);
+                if is_double && safety.is_recently_acting() && !safety.is_killed() {
+                    let st = safety.trip("Chủ nhân nhấn Esc 2 lần (Skydive dừng khẩn cấp)");
+                    let _ = app.emit("safety:killed", &st);
+                    last_press = None;
+                }
+            }
+            was_down = is_down;
+        }
+    });
+    #[cfg(not(windows))]
+    let _ = (app, safety);
+}
+
 pub fn run() {
     win_native::init_dpi_awareness();
     let cfg = load_config();
+    let config_arc = Arc::new(Mutex::new(cfg.clone()));
     let db = Arc::new(Database::open_default().expect("Failed to open SQLite DB"));
     let safety = Arc::new(SafetyController::new());
     let ext = Arc::new(ExtensionBridge::new());
@@ -583,9 +613,11 @@ pub fn run() {
     let native_audio = Arc::new(NativeAudioController::default());
     let llm = Arc::new(LlmState::default());
     let tool_ctx = Arc::new(ToolContext {
+        config: config_arc.clone(),
         db: db.clone(),
         safety: safety.clone(),
         ext: ext.clone(),
+        last_snapshot_id: Mutex::new(String::new()),
         last_elements: Mutex::new(Vec::new()),
     });
     let hit_test = Arc::new(Mutex::new(HitTestState {
@@ -595,9 +627,9 @@ pub fn run() {
     }));
 
     let state = AppState {
-        config: Arc::new(Mutex::new(cfg.clone())),
+        config: config_arc,
         db,
-        safety,
+        safety: safety.clone(),
         ext: ext.clone(),
         stt: stt.clone(),
         native_audio,
@@ -670,8 +702,9 @@ pub fn run() {
                 ext_clone.start_server().await;
             });
 
-            // Start 30ms Win32 click-through hit-test loop
+            // Start 30ms Win32 click-through hit-test loop & 25ms Skydive Double-Esc watcher
             spawn_hit_test_loop(handle.clone(), hit_test.clone());
+            spawn_double_esc_watcher(handle.clone(), safety.clone());
 
             if bg_boot {
                 let _ = handle.emit("app:background-boot", true);

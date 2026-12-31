@@ -70,6 +70,12 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
   const inputApiKey = document.getElementById("input-api-key") as HTMLInputElement;
   const btnClearKey = document.getElementById("btn-clear-key") as HTMLButtonElement;
   const selectSkydiveMode = document.getElementById("select-skydive-mode") as HTMLSelectElement;
+  const grounderPresetChips = document.getElementById("grounder-preset-chips") as HTMLDivElement | null;
+  const inputGrounderUrl = document.getElementById("input-grounder-url") as HTMLInputElement | null;
+  const inputGrounderModel = document.getElementById("input-grounder-model") as HTMLInputElement | null;
+  const grounderKeyStatus = document.getElementById("grounder-key-status") as HTMLDivElement | null;
+  const inputGrounderKey = document.getElementById("input-grounder-key") as HTMLInputElement | null;
+  const btnClearGrounderKey = document.getElementById("btn-clear-grounder-key") as HTMLButtonElement | null;
   const selectSttModel = document.getElementById("select-stt-model") as HTMLSelectElement;
   const hardwareProfileStatus = document.getElementById("hardware-profile-status") as HTMLDivElement | null;
   const btnInstallUniversalStt = document.getElementById("btn-install-universal-stt") as HTMLButtonElement | null;
@@ -245,6 +251,15 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
       ? `Đã nạp Linh Thạch: ${cfg.maskedApiKey}`
       : "Chưa nạp khóa (vào mục Linh Thạch để nhập Gemini API Key)";
     selectSkydiveMode.value = cfg.skydiveMode;
+    if (inputGrounderUrl) inputGrounderUrl.value = cfg.grounderBaseUrl || "";
+    if (inputGrounderModel) inputGrounderModel.value = cfg.grounderModel || "";
+    if (grounderKeyStatus) {
+      grounderKeyStatus.textContent = cfg.hasGrounderApiKey
+        ? `Đã nạp Grounder Key: ${cfg.maskedGrounderApiKey}`
+        : cfg.grounderModel
+        ? `Dùng ${cfg.grounderModel} (chung key OpenAI-Compatible nếu trống)`
+        : "Mặc định: tự dùng API Vision / Gemini hiện có";
+    }
     selectSttModel.value = cfg.sttModel || "tinyasr_vi";
     if (selectMicDevice) {
       const exists = Array.from(selectMicDevice.options).some(
@@ -309,6 +324,20 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
         `Đã điền mẫu ${chip.textContent} — nhập API Key (nếu cần) rồi nhấn Lưu Linh Thạch.`
       );
     });
+  });
+
+  grounderPresetChips?.querySelectorAll<HTMLButtonElement>(".chip-btn").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      if (inputGrounderUrl) inputGrounderUrl.value = chip.dataset.url ?? "";
+      if (inputGrounderModel) inputGrounderModel.value = chip.dataset.model ?? "";
+      deps.showNotice(`Đã chọn Grounder: ${chip.textContent} — nhấn Lưu Linh Thạch để áp dụng.`);
+    });
+  });
+
+  btnClearGrounderKey?.addEventListener("click", async () => {
+    const saved = await window.tianji.saveConfig({ clearGrounderApiKey: true });
+    applyConfigToUi(saved);
+    deps.showNotice("Đã xóa API Key riêng của Cloud Grounder.");
   });
 
   btnInstallUniversalStt?.addEventListener("click", async () => {
@@ -513,6 +542,9 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
       anthropicModel: inputAnthropicModel?.value.trim() || "claude-sonnet-4-5",
       anthropicApiKey: inputAnthropicKey?.value.trim() || undefined,
       anthropicSupportsVision: toggleAnthropicVision?.checked ?? true,
+      grounderBaseUrl: inputGrounderUrl?.value.trim() ?? "",
+      grounderModel: inputGrounderModel?.value.trim() ?? "",
+      grounderApiKey: inputGrounderKey?.value.trim() || undefined,
       voice: selectVoicePreset.value || "zh-CN-XiaoxiaoNeural",
       voiceStyle: selectVoiceStyle.value as VoiceStyle,
       etherealVoiceEffect: toggleEtherealVoice.checked,
@@ -531,6 +563,7 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
     inputApiKey.value = "";
     inputOpenaiKey.value = "";
     if (inputAnthropicKey) inputAnthropicKey.value = "";
+    if (inputGrounderKey) inputGrounderKey.value = "";
     applyConfigToUi(saved);
     const micChanged = deps.wakeListener.configureAudio(
       saved.micDeviceId || "",

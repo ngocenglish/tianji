@@ -95,7 +95,7 @@ pub async fn run_gemini_loop(
     let mut forced_retry = false;
     let mut final_raw = String::new();
 
-    for _hop in 0..10 {
+    for _hop in 0..12 {
         let mut body = json!({
             "systemInstruction": { "parts": [{ "text": system_prompt }] },
             "contents": contents,

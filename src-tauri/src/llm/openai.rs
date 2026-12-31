@@ -100,7 +100,7 @@ pub async fn run_openai_loop(
     let mut forced_retry_done = false;
     let mut final_raw_text = String::new();
     let mut already_spoken = false;
-    let max_hops = 10usize;
+    let max_hops = 12usize;
 
     for hop in 0..max_hops {
         let mut assistant_text = String::new();

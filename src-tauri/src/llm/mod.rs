@@ -1,5 +1,6 @@
 pub mod anthropic;
 pub mod gemini;
+pub mod grounder;
 pub mod openai;
 pub mod prompt;
 
@@ -114,12 +115,17 @@ pub async fn run_text_turn(
     user_text: &str,
     include_screen: bool,
 ) -> Result<TextCommandFallbackResult, String> {
+    let _acting_guard = tool_ctx.safety.begin_acting();
     let turn_start = Instant::now();
     let trimmed = user_text.trim();
     if trimmed.is_empty() {
+        let (reply, vi_subtitle) = match cfg.voice_style.as_str() {
+            "guofeng_zh" => ("我在。".to_string(), Some("Có tôi.".to_string())),
+            _ => ("Có tôi.".to_string(), None),
+        };
         return Ok(TextCommandFallbackResult {
-            reply: "天机在此，请主人吩咐。".into(),
-            vi_subtitle: Some("Thiên Cơ ở đây, xin chủ nhân phân phó.".into()),
+            reply,
+            vi_subtitle,
             tools_executed: Vec::new(),
             emotion: Some("gentle".into()),
             already_spoken: false,
@@ -197,20 +203,33 @@ pub async fn run_text_turn(
         prompt::build_system_prompt(cfg, &memory_ctx, &desktop_snapshot, ext_connected);
     let need_vision = prompt::should_use_vision(trimmed, include_screen, &cfg.skydive_mode);
 
-    let initial_screen_b64 = if need_vision {
+    let captured_screen = if need_vision {
         tokio::task::spawn_blocking(|| crate::win_native::capture_screen_context(true))
             .await
             .ok()
             .and_then(|r| r.ok())
-            .map(|sc| {
-                if let Ok(mut g) = tool_ctx.last_elements.lock() {
-                    *g = sc.elements.clone();
-                }
-                sc.base64
-            })
     } else {
         None
     };
+
+    let mut grounded_user_text = trimmed.to_string();
+    let initial_screen_b64 = if let Some(sc) = captured_screen {
+        if let Ok(mut sg) = tool_ctx.last_snapshot_id.lock() {
+            *sg = sc.snapshot_id.clone();
+        }
+        if let Ok(mut g) = tool_ctx.last_elements.lock() {
+            *g = sc.elements.clone();
+        }
+        let som_table = crate::win_native::format_elements_table(&sc.elements);
+        grounded_user_text.push_str(&format!(
+            "\n\n[ACTIVE WINDOW & SET-OF-MARK UIA ELEMENTS (Snapshot @{} · {})]:\n{som_table}",
+            sc.snapshot_id, sc.active_window
+        ));
+        Some(sc.base64)
+    } else {
+        None
+    };
+    let trimmed = grounded_user_text.as_str();
 
     // Route vision turns respecting `skydive_mode` ("auto" | "gemini_vision" | "local_vision" | "off")
     let has_screen = initial_screen_b64.is_some();
@@ -233,6 +252,12 @@ pub async fn run_text_turn(
         cfg.llm_provider.as_str()
     };
 
+    let effective_screen_b64 = match route_target {
+        "gemini" | "local_vision" => initial_screen_b64,
+        _ if active_provider_has_vision(cfg) => initial_screen_b64,
+        _ => None,
+    };
+
     let res = match route_target {
         "local_vision" => {
             openai::run_openai_loop(
@@ -247,7 +272,7 @@ pub async fn run_text_turn(
                 true,
                 &system_prompt,
                 trimmed,
-                initial_screen_b64,
+                effective_screen_b64,
             )
             .await
         }
@@ -265,10 +290,10 @@ pub async fn run_text_turn(
                     &cfg.local_model
                 },
                 cfg.local_supports_tools,
-                cfg.local_supports_vision || has_screen,
+                cfg.local_supports_vision || (has_screen && effective_screen_b64.is_some()),
                 &system_prompt,
                 trimmed,
-                initial_screen_b64,
+                effective_screen_b64,
             )
             .await
         }
@@ -286,7 +311,7 @@ pub async fn run_text_turn(
                 cfg.openai_supports_vision,
                 &system_prompt,
                 trimmed,
-                initial_screen_b64,
+                effective_screen_b64,
             )
             .await
         }
@@ -298,7 +323,7 @@ pub async fn run_text_turn(
                 cfg,
                 &system_prompt,
                 trimmed,
-                initial_screen_b64,
+                effective_screen_b64,
             )
             .await
         }
@@ -310,7 +335,7 @@ pub async fn run_text_turn(
                 cfg,
                 &system_prompt,
                 trimmed,
-                initial_screen_b64,
+                effective_screen_b64,
             )
             .await
         }

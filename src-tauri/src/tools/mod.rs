@@ -1,3 +1,4 @@
+use crate::config::StoredConfig;
 use crate::db::Database;
 use crate::ext_bridge::{
     cdp_click, cdp_list_tabs, cdp_navigate, cdp_read_page, cdp_type, cdp_youtube_control,
@@ -5,7 +6,7 @@ use crate::ext_bridge::{
 };
 use crate::interpreter;
 use crate::safety::{classify_command, CommandTier, SafetyController};
-use crate::win_native::{self, MarkedElement};
+use crate::win_native::{self, parse_element_ref, MarkedElement};
 use crate::youtube;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -33,10 +34,49 @@ pub mod schema;
 pub use schema::*;
 
 pub struct ToolContext {
+    pub config: Arc<Mutex<StoredConfig>>,
     pub db: Arc<Database>,
     pub safety: Arc<SafetyController>,
     pub ext: Arc<ExtensionBridge>,
+    pub last_snapshot_id: Mutex<String>,
     pub last_elements: Mutex<Vec<MarkedElement>>,
+}
+
+fn resolve_element(
+    ctx: &ToolContext,
+    ref_id: Option<&str>,
+    num_id: Option<u64>,
+) -> Result<MarkedElement, String> {
+    let cur_snap = ctx
+        .last_snapshot_id
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let parsed_id = if let Some(rs) = ref_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((snap_opt, id)) = parse_element_ref(rs) else {
+            return Err(format!("Mã phần tử '{rs}' không hợp lệ (ví dụ đúng: '@s1:e4' hoặc '4')."));
+        };
+        if let Some(ref snap) = snap_opt {
+            if !cur_snap.is_empty() && snap != &cur_snap {
+                return Err(format!(
+                    "STALE_REF: Snapshot @{snap} đã hết hạn (hiện tại là @{cur_snap}). Hãy gọi desktop_snapshot hoặc capture_screen_context mới trước khi thao tác."
+                ));
+            }
+        }
+        id
+    } else if let Some(n) = num_id {
+        n as usize
+    } else {
+        return Err("Thiếu ref_id hoặc id phần tử. Hãy gọi desktop_snapshot trước.".into());
+    };
+
+    ctx.last_elements
+        .lock()
+        .ok()
+        .and_then(|g| g.iter().find(|e| e.id == parsed_id).cloned())
+        .ok_or_else(|| {
+            format!("Không tìm thấy phần tử [{parsed_id}]. Hãy gọi desktop_snapshot hoặc capture_screen_context trước.")
+        })
 }
 
 fn emit_highlight(app: &AppHandle, x_px: i32, y_px: i32, label: &str, style: &str) {
@@ -68,6 +108,7 @@ pub async fn execute_tool(
             screen_frame_base64: None,
         };
     }
+    let _acting_guard = ctx.safety.begin_acting();
 
     let _ = app.emit("agent:progress", format!("Đang thi pháp: {name}..."));
     let res = execute_tool_inner(app, ctx, confirm_sensitive, name, args).await;
@@ -108,10 +149,28 @@ async fn execute_tool_inner(
         "get_system_info" => ok(win_native::get_system_info()),
 
         "open_application" => {
-            let app_name = args.get("app_name").and_then(|v| v.as_str()).unwrap_or("");
-            let a = args.get("args").and_then(|v| v.as_str()).unwrap_or("");
-            match win_native::open_application(app_name, a) {
-                Ok(msg) => ok(json!({ "message": msg })),
+            let app_name = args
+                .get("app_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let a = args
+                .get("args")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            match tokio::task::spawn_blocking(move || win_native::open_application(&app_name, &a))
+                .await
+                .map_err(|e| e.to_string())
+            {
+                Ok(Ok(msg)) => {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    ok(json!({
+                        "message": msg,
+                        "activeWindow": win_native::get_foreground_window_title()
+                    }))
+                }
+                Ok(Err(e)) => err(e),
                 Err(e) => err(e),
             }
         }
@@ -411,12 +470,54 @@ async fn execute_tool_inner(
             ok(json!({ "query": query, "count": hits.len(), "files": hits }))
         }
 
+        "desktop_snapshot" => {
+            let target_win = args
+                .get("target_window")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let snap = tokio::task::spawn_blocking(move || {
+                win_native::capture_desktop_snapshot_only(target_win.as_deref())
+            })
+            .await
+            .map_err(|e| e.to_string());
+            match snap {
+                Ok(Ok(res)) => {
+                    if let Ok(mut sg) = ctx.last_snapshot_id.lock() {
+                        *sg = res.snapshot_id.clone();
+                    }
+                    if let Ok(mut g) = ctx.last_elements.lock() {
+                        *g = res.elements.clone();
+                    }
+                    let table = win_native::format_elements_table(&res.elements);
+                    ok(json!({
+                        "snapshotId": res.snapshot_id,
+                        "activeWindow": res.active_window,
+                        "elementCount": res.elements.len(),
+                        "elements": table
+                    }))
+                }
+                Ok(Err(e)) => err(e),
+                Err(e) => err(e),
+            }
+        }
+
         "capture_screen_context" => {
-            let cap = tokio::task::spawn_blocking(|| win_native::capture_screen_context(true))
-                .await
-                .map_err(|e| e.to_string());
+            let target_win = args
+                .get("target_window")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let cap = tokio::task::spawn_blocking(move || {
+                win_native::capture_screen_context_for_window(true, target_win.as_deref())
+            })
+            .await
+            .map_err(|e| e.to_string());
             match cap {
                 Ok(Ok(res)) => {
+                    if let Ok(mut sg) = ctx.last_snapshot_id.lock() {
+                        *sg = res.snapshot_id.clone();
+                    }
                     if let Ok(mut g) = ctx.last_elements.lock() {
                         *g = res.elements.clone();
                     }
@@ -424,6 +525,7 @@ async fn execute_tool_inner(
                     ToolExecutionResult {
                         ok: true,
                         data: Some(json!({
+                            "snapshotId": res.snapshot_id,
                             "activeWindow": res.active_window,
                             "width": res.width,
                             "height": res.height,
@@ -440,46 +542,148 @@ async fn execute_tool_inner(
         }
 
         "click_element" => {
-            let id = args.get("id").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let ref_id = args.get("ref_id").and_then(|v| v.as_str());
+            let num_id = args.get("id").and_then(|v| v.as_u64());
             let dbl = args.get("double_click").and_then(|v| v.as_bool()).unwrap_or(false);
-            let el = ctx
-                .last_elements
-                .lock()
-                .ok()
-                .and_then(|g| g.iter().find(|e| e.id == id).cloned());
-            let Some(target) = el else {
-                return err(format!("Không tìm thấy phần tử [{id}]. Hãy gọi capture_screen_context trước."));
+            let headed = args.get("headed").and_then(|v| v.as_bool()).unwrap_or(false);
+            let button = args.get("button").and_then(|v| v.as_str()).unwrap_or("left");
+            let target = match resolve_element(ctx, ref_id, num_id) {
+                Ok(el) => el,
+                Err(e) => return err(e),
             };
+            let before_hash = tokio::task::spawn_blocking(win_native::quick_screen_hash)
+                .await
+                .unwrap_or_default();
+
+            if !headed && !dbl && button.eq_ignore_ascii_case("left") {
+                let target_clone = target.clone();
+                if let Ok(Ok(mode)) = tokio::task::spawn_blocking(move || {
+                    win_native::uia_interact_element(&target_clone, "invoke", None)
+                })
+                .await
+                {
+                    emit_highlight(
+                        app,
+                        target.screen_x,
+                        target.screen_y,
+                        &format!("[{}] {}", target.id, target.name),
+                        "click",
+                    );
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    let after_hash = tokio::task::spawn_blocking(win_native::quick_screen_hash)
+                        .await
+                        .unwrap_or_default();
+                    return ok(json!({
+                        "clicked": target.id,
+                        "refId": target.ref_id,
+                        "name": target.name,
+                        "executionMode": mode,
+                        "screenChanged": before_hash != after_hash,
+                        "activeWindow": win_native::get_foreground_window_title()
+                    }));
+                }
+            }
+
+            if target.hwnd != 0 {
+                win_native::focus_window_hwnd(target.hwnd);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
             let (cx, cy) = win_native::get_cursor_pos();
             if ctx.safety.check_hijack(cx, cy) {
                 return err("Chủ nhân đã giành lại chuột — đã phong ấn an toàn.".into());
             }
             emit_highlight(app, target.screen_x, target.screen_y, &format!("[{}] {}", target.id, target.name), "click");
-            let act = if dbl { "double_click" } else { "click" };
-            match win_native::mouse_action_screen_px(act, target.screen_x, target.screen_y, "left", 0) {
+            let act = if dbl {
+                "double_click"
+            } else if button.eq_ignore_ascii_case("right") {
+                "right_click"
+            } else {
+                "click"
+            };
+            match win_native::mouse_action_screen_px(act, target.screen_x, target.screen_y, button, 0) {
                 Ok((px, py)) => {
                     ctx.safety.record_cursor(px, py);
-                    ok(json!({ "clicked": target.id, "name": target.name, "x": px, "y": py }))
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    let after_hash = tokio::task::spawn_blocking(win_native::quick_screen_hash)
+                        .await
+                        .unwrap_or_default();
+                    ok(json!({
+                        "clicked": target.id,
+                        "refId": target.ref_id,
+                        "name": target.name,
+                        "executionMode": "headed_mouse",
+                        "x": px,
+                        "y": py,
+                        "screenChanged": before_hash != after_hash,
+                        "activeWindow": win_native::get_foreground_window_title()
+                    }))
                 }
                 Err(e) => err(e),
             }
         }
 
         "type_into_element" => {
+            let ref_id = args.get("ref_id").and_then(|v| v.as_str());
+            let num_id = args.get("id").and_then(|v| v.as_u64());
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let enter = args.get("press_enter").and_then(|v| v.as_bool()).unwrap_or(false);
-            if let Some(id) = args.get("id").and_then(|v| v.as_u64()) {
-                let el = ctx
-                    .last_elements
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.iter().find(|e| e.id == id as usize).cloned());
-                if let Some(target) = el {
-                    emit_highlight(app, target.screen_x, target.screen_y, &format!("[{}]", target.id), "click");
-                    let _ = win_native::mouse_action_screen_px("click", target.screen_x, target.screen_y, "left", 0);
-                    ctx.safety.record_cursor(target.screen_x, target.screen_y);
-                    tokio::time::sleep(Duration::from_millis(80)).await;
+            let clear_first = args.get("clear_first").and_then(|v| v.as_bool()).unwrap_or(false);
+            let headed = args.get("headed").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let resolved_target = if ref_id.is_some() || num_id.is_some() {
+                match resolve_element(ctx, ref_id, num_id) {
+                    Ok(el) => Some(el),
+                    Err(e) => return err(e),
                 }
+            } else {
+                None
+            };
+
+            let before_hash = tokio::task::spawn_blocking(win_native::quick_screen_hash)
+                .await
+                .unwrap_or_default();
+
+            if let Some(ref target) = resolved_target {
+                if !headed
+                    && !enter
+                    && !clear_first
+                    && target.actions.iter().any(|a| a == "set_value")
+                {
+                    let target_clone = target.clone();
+                    let val_owned = text.to_string();
+                    if let Ok(Ok(mode)) = tokio::task::spawn_blocking(move || {
+                        win_native::uia_interact_element(&target_clone, "set_value", Some(&val_owned))
+                    })
+                    .await
+                    {
+                        emit_highlight(app, target.screen_x, target.screen_y, &format!("[{}]", target.id), "click");
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let after_hash = tokio::task::spawn_blocking(win_native::quick_screen_hash)
+                            .await
+                            .unwrap_or_default();
+                        return ok(json!({
+                            "typed": text,
+                            "refId": target.ref_id,
+                            "executionMode": mode,
+                            "screenChanged": before_hash != after_hash,
+                            "activeWindow": win_native::get_foreground_window_title()
+                        }));
+                    }
+                }
+                if target.hwnd != 0 {
+                    win_native::focus_window_hwnd(target.hwnd);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+                emit_highlight(app, target.screen_x, target.screen_y, &format!("[{}]", target.id), "click");
+                let _ = win_native::mouse_action_screen_px("click", target.screen_x, target.screen_y, "left", 0);
+                ctx.safety.record_cursor(target.screen_x, target.screen_y);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            if clear_first {
+                let _ = win_native::press_key_combo("ctrl+a");
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = win_native::press_key_combo("backspace");
+                tokio::time::sleep(Duration::from_millis(30)).await;
             }
             if let Err(e) = win_native::type_unicode_text(text) {
                 return err(e);
@@ -487,7 +691,172 @@ async fn execute_tool_inner(
             if enter {
                 let _ = win_native::press_key_combo("enter");
             }
-            ok(json!({ "typed": text, "enter": enter }))
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            let after_hash = tokio::task::spawn_blocking(win_native::quick_screen_hash)
+                .await
+                .unwrap_or_default();
+            ok(json!({
+                "typed": text,
+                "enter": enter,
+                "clearFirst": clear_first,
+                "executionMode": "headed_keyboard",
+                "screenChanged": before_hash != after_hash,
+                "activeWindow": win_native::get_foreground_window_title()
+            }))
+        }
+
+        "visual_click" => {
+            let desc = args.get("target_description").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if desc.is_empty() {
+                return err("Thiếu target_description cho visual_click.".into());
+            }
+            let target_win = args
+                .get("target_window")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let dbl = args.get("double_click").and_then(|v| v.as_bool()).unwrap_or(false);
+            let button = args.get("button").and_then(|v| v.as_str()).unwrap_or("left");
+
+            let cap = tokio::task::spawn_blocking(move || {
+                win_native::capture_screen_context_for_window(false, target_win.as_deref())
+            })
+            .await
+            .map_err(|e| e.to_string());
+            let sc = match cap {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => return err(e),
+                Err(e) => return err(e),
+            };
+            let cfg_snap = ctx.config.lock().map(|g| g.clone()).unwrap_or_default();
+            let pt = match crate::llm::grounder::ground_visual_target(&cfg_snap, desc, &sc.base64).await {
+                Ok(p) => p,
+                Err(e) => return err(e),
+            };
+
+            let (bx, by, bw, bh) = win_native::get_screen_bounds();
+            let px = bx + ((pt.x.clamp(0.0, 1000.0) / 1000.0) * bw as f64).round() as i32;
+            let py = by + ((pt.y.clamp(0.0, 1000.0) / 1000.0) * bh as f64).round() as i32;
+            let (cx, cy) = win_native::get_cursor_pos();
+            if ctx.safety.check_hijack(cx, cy) {
+                return err("Chủ nhân đã giành lại chuột — đã phong ấn an toàn.".into());
+            }
+            emit_highlight(app, px, py, &pt.label, "click");
+            let before_hash = tokio::task::spawn_blocking(win_native::quick_screen_hash)
+                .await
+                .unwrap_or_default();
+            let act = if dbl {
+                "double_click"
+            } else if button.eq_ignore_ascii_case("right") {
+                "right_click"
+            } else {
+                "click"
+            };
+            match win_native::mouse_action_screen_px(act, px, py, button, 0) {
+                Ok((rx, ry)) => {
+                    ctx.safety.record_cursor(rx, ry);
+                    tokio::time::sleep(Duration::from_millis(240)).await;
+                    let after_hash = tokio::task::spawn_blocking(win_native::quick_screen_hash)
+                        .await
+                        .unwrap_or_default();
+                    ok(json!({
+                        "grounded": true,
+                        "x": pt.x,
+                        "y": pt.y,
+                        "label": pt.label,
+                        "provider": pt.provider,
+                        "screenChanged": before_hash != after_hash,
+                        "activeWindow": win_native::get_foreground_window_title()
+                    }))
+                }
+                Err(e) => err(e),
+            }
+        }
+
+        "visual_type" => {
+            let desc = args.get("target_description").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if desc.is_empty() {
+                return err("Thiếu target_description cho visual_type.".into());
+            }
+            let target_win = args
+                .get("target_window")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let enter = args.get("press_enter").and_then(|v| v.as_bool()).unwrap_or(false);
+            let clear_first = args.get("clear_first").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let cap = tokio::task::spawn_blocking(move || {
+                win_native::capture_screen_context_for_window(false, target_win.as_deref())
+            })
+            .await
+            .map_err(|e| e.to_string());
+            let sc = match cap {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => return err(e),
+                Err(e) => return err(e),
+            };
+            let cfg_snap = ctx.config.lock().map(|g| g.clone()).unwrap_or_default();
+            let pt = match crate::llm::grounder::ground_visual_target(&cfg_snap, desc, &sc.base64).await {
+                Ok(p) => p,
+                Err(e) => return err(e),
+            };
+            let (bx, by, bw, bh) = win_native::get_screen_bounds();
+            let px = bx + ((pt.x.clamp(0.0, 1000.0) / 1000.0) * bw as f64).round() as i32;
+            let py = by + ((pt.y.clamp(0.0, 1000.0) / 1000.0) * bh as f64).round() as i32;
+            let (cx, cy) = win_native::get_cursor_pos();
+            if ctx.safety.check_hijack(cx, cy) {
+                return err("Chủ nhân đã giành lại chuột — đã phong ấn an toàn.".into());
+            }
+            emit_highlight(app, px, py, &pt.label, "click");
+            let before_hash = tokio::task::spawn_blocking(win_native::quick_screen_hash)
+                .await
+                .unwrap_or_default();
+            if let Err(e) = win_native::mouse_action_screen_px("click", px, py, "left", 0) {
+                return err(e);
+            }
+            ctx.safety.record_cursor(px, py);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            if clear_first {
+                let _ = win_native::press_key_combo("ctrl+a");
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = win_native::press_key_combo("backspace");
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            if let Err(e) = win_native::type_unicode_text(text) {
+                return err(e);
+            }
+            if enter {
+                let _ = win_native::press_key_combo("enter");
+            }
+            tokio::time::sleep(Duration::from_millis(240)).await;
+            let after_hash = tokio::task::spawn_blocking(win_native::quick_screen_hash)
+                .await
+                .unwrap_or_default();
+            ok(json!({
+                "grounded": true,
+                "typed": text,
+                "x": pt.x,
+                "y": pt.y,
+                "label": pt.label,
+                "provider": pt.provider,
+                "screenChanged": before_hash != after_hash,
+                "activeWindow": win_native::get_foreground_window_title()
+            }))
+        }
+
+        "wait_ms" => {
+            let ms = args
+                .get("duration_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(500)
+                .clamp(100, 5000);
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            ok(json!({
+                "waitedMs": ms,
+                "activeWindow": win_native::get_foreground_window_title()
+            }))
         }
 
         "highlight_screen_region" => {
@@ -511,6 +880,20 @@ async fn execute_tool_inner(
             let (cx, cy) = win_native::get_cursor_pos();
             if ctx.safety.check_hijack(cx, cy) {
                 return err("Chủ nhân đã giành lại chuột — đã phong ấn an toàn.".into());
+            }
+            if action.eq_ignore_ascii_case("drag") {
+                let x1 = nx.unwrap_or(500.0);
+                let y1 = ny.unwrap_or(500.0);
+                let x2 = args.get("to_x").and_then(|v| v.as_f64()).unwrap_or(x1);
+                let y2 = args.get("to_y").and_then(|v| v.as_f64()).unwrap_or(y1);
+                match win_native::mouse_drag_normalized(x1, y1, x2, y2, button) {
+                    Ok((px, py)) => {
+                        ctx.safety.record_cursor(px, py);
+                        emit_highlight(app, px, py, "drag", "click");
+                        return ok(json!({ "action": "drag", "x": px, "y": py }));
+                    }
+                    Err(e) => return err(e),
+                }
             }
             match win_native::mouse_action(action, nx, ny, button, delta) {
                 Ok((px, py)) => {

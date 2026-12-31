@@ -1,8 +1,9 @@
+use super::capture::build_interactive_uia_condition;
 use super::desktop::{
     focus_hwnd, get_foreground_window_title, is_browser_window_title, list_windows,
     mouse_action_screen_px, press_key_combo, strip_invisible_chars, tab_title_matches,
 };
-use super::WindowInfo;
+use super::{MarkedElement, WindowInfo};
 use serde::{Deserialize, Serialize};
 
 #[cfg(windows)]
@@ -15,8 +16,12 @@ use windows::Win32::System::Com::{
 };
 #[cfg(windows)]
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ButtonControlTypeId,
-    UIA_ControlTypePropertyId, UIA_TabItemControlTypeId,
+    CUIAutomation, ExpandCollapseState_Expanded, IUIAutomation,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+    TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_SelectionItemPatternId,
+    UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +113,140 @@ pub fn uia_list_browser_tabs() -> Vec<BrowserTabInfo> {
     #[cfg(not(windows))]
     {
         Vec::new()
+    }
+}
+
+/// Vercel agent-desktop style headless background execution using Windows UIA Control Patterns
+/// (`Invoke`, `Toggle`, `SelectionItem`, `ExpandCollapse`, `Value`). Returns `Err("pattern_unavailable")`
+/// when the target control requires a headed physical click/keyboard fallback.
+pub fn uia_interact_element(
+    el_meta: &MarkedElement,
+    op: &str,
+    value: Option<&str>,
+) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        if el_meta.hwnd == 0 {
+            return Err("pattern_unavailable".into());
+        }
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let did_init = hr.is_ok();
+            let outcome = (|| -> Result<String, String> {
+                let auto: IUIAutomation =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                        .map_err(|_| "pattern_unavailable".to_string())?;
+                let root = auto
+                    .ElementFromHandle(HWND(el_meta.hwnd as *mut _))
+                    .map_err(|_| "pattern_unavailable".to_string())?;
+                let cond = build_interactive_uia_condition(&auto)
+                    .map_err(|_| "pattern_unavailable".to_string())?;
+                let found = root
+                    .FindAll(TreeScope_Descendants, &cond)
+                    .map_err(|_| "pattern_unavailable".to_string())?;
+                let len = found.Length().unwrap_or(0).min(260);
+
+                let mut best: Option<(i64, windows::Win32::UI::Accessibility::IUIAutomationElement)> =
+                    None;
+                for i in 0..len {
+                    let Ok(candidate) = found.GetElement(i) else {
+                        continue;
+                    };
+                    let Ok(rect) = candidate.CurrentBoundingRectangle() else {
+                        continue;
+                    };
+                    let cx = rect.left + (rect.right - rect.left) / 2;
+                    let cy = rect.top + (rect.bottom - rect.top) / 2;
+                    let dx = (cx - el_meta.screen_x) as i64;
+                    let dy = (cy - el_meta.screen_y) as i64;
+                    let dist2 = dx * dx + dy * dy;
+
+                    let cand_auto = candidate
+                        .CurrentAutomationId()
+                        .map(|b: BSTR| strip_invisible_chars(&b.to_string()))
+                        .unwrap_or_default();
+                    let cand_name = candidate
+                        .CurrentName()
+                        .map(|b: BSTR| strip_invisible_chars(&b.to_string()))
+                        .unwrap_or_default();
+
+                    let id_match =
+                        !el_meta.automation_id.is_empty() && cand_auto.trim() == el_meta.automation_id;
+                    let name_match = !el_meta.name.is_empty() && cand_name.trim() == el_meta.name;
+
+                    if dist2 <= 900 || id_match || (name_match && dist2 <= 10_000) {
+                        let penalty = if id_match {
+                            dist2 / 4
+                        } else if name_match {
+                            dist2 / 2
+                        } else {
+                            dist2 + 400
+                        };
+                        if best.as_ref().map(|(b, _)| penalty < *b).unwrap_or(true) {
+                            best = Some((penalty, candidate));
+                        }
+                    }
+                }
+
+                let Some((_, target)) = best else {
+                    return Err("pattern_unavailable".into());
+                };
+
+                if op == "set_value" {
+                    let val = value.unwrap_or("");
+                    if let Ok(vp) = target.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                        if vp.SetValue(&BSTR::from(val)).is_ok() {
+                            return Ok("uia_set_value".into());
+                        }
+                    }
+                    return Err("pattern_unavailable".into());
+                }
+
+                if let Ok(inv) =
+                    target.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                {
+                    if inv.Invoke().is_ok() {
+                        return Ok("uia_invoke".into());
+                    }
+                }
+                if let Ok(tog) =
+                    target.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                {
+                    if tog.Toggle().is_ok() {
+                        return Ok("uia_toggle".into());
+                    }
+                }
+                if let Ok(sel) = target.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                ) {
+                    if sel.Select().is_ok() {
+                        return Ok("uia_select".into());
+                    }
+                }
+                if let Ok(exp) = target.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                    UIA_ExpandCollapsePatternId,
+                ) {
+                    let expanded = exp
+                        .CurrentExpandCollapseState()
+                        .map(|s| s == ExpandCollapseState_Expanded)
+                        .unwrap_or(false);
+                    let res = if expanded { exp.Collapse() } else { exp.Expand() };
+                    if res.is_ok() {
+                        return Ok("uia_expand".into());
+                    }
+                }
+                Err("pattern_unavailable".into())
+            })();
+            if did_init {
+                CoUninitialize();
+            }
+            outcome
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (el_meta, op, value);
+        Err("pattern_unavailable".into())
     }
 }
 

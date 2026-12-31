@@ -26,11 +26,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
-    VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8,
-    VK_F9, VK_HOME, VK_LEFT, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-    VK_MEDIA_PREV_TRACK, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
-    VK_TAB, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6,
+    VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MENU, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_4,
+    VK_OEM_5, VK_OEM_6, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP, VK_VOLUME_DOWN,
+    VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 #[cfg(windows)]
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -173,6 +175,98 @@ pub(crate) fn focus_hwnd(hwnd: HWND) {
     }
 }
 
+pub fn focus_window_hwnd(hwnd_val: isize) -> bool {
+    if hwnd_val == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        focus_hwnd(HWND(hwnd_val as *mut _));
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn get_foreground_non_tianji_window() -> Option<WindowInfo> {
+    #[cfg(windows)]
+    {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null() {
+                let mut pid = 0u32;
+                let _ = GetWindowThreadProcessId(fg, Some(&mut pid));
+                let title = get_foreground_window_title();
+                if pid != std::process::id() && !title.is_empty() && title != "TianJi" {
+                    return Some(WindowInfo {
+                        hwnd: fg.0 as isize,
+                        title,
+                    });
+                }
+            }
+        }
+        list_windows().into_iter().next()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn expand_window_query_aliases(raw: &str) -> Vec<String> {
+    let q = crate::db::normalize_vn(raw);
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![q.clone()];
+    match q.as_str() {
+        "trinh duyet" | "browser" => {
+            out.extend(["microsoft edge", "google chrome", "brave", "firefox", "cốc cốc"].map(String::from));
+        }
+        "vs code" | "vscode" | "code" => {
+            out.push("visual studio code".to_string());
+        }
+        "ghi chu" => out.push("notepad".to_string()),
+        "may tinh" => out.push("calculator".to_string()),
+        "thu muc" | "file explorer" | "explorer" => {
+            out.extend(["file explorer", "explorer"].map(String::from));
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn find_window_by_query(target: &str) -> Option<WindowInfo> {
+    let q = crate::db::normalize_vn(target);
+    if q.is_empty()
+        || matches!(
+            q.as_str(),
+            "hien tai" | "nay" | "cua so nay" | "cua so hien tai" | "dang mo" | "current"
+        )
+    {
+        return get_foreground_non_tianji_window();
+    }
+    let wins = list_windows();
+    if q == "trinh duyet" || q == "browser" {
+        if let Some(bw) = wins.iter().find(|w| is_browser_window_title(&w.title)) {
+            return Some(bw.clone());
+        }
+    }
+    let candidates = expand_window_query_aliases(target);
+    for cand in &candidates {
+        if let Some(hit) = wins
+            .iter()
+            .find(|w| crate::db::normalize_vn(&w.title).contains(cand.as_str()))
+        {
+            return Some(hit.clone());
+        }
+    }
+    wins.into_iter()
+        .find(|w| tab_title_matches(&w.title, target))
+}
+
 pub fn is_browser_window_title(title: &str) -> bool {
     let l = strip_invisible_chars(title).to_lowercase();
     l.contains("microsoft edge")
@@ -242,25 +336,7 @@ pub fn manage_window_with_force(
     }
     #[cfg(windows)]
     {
-        let wins = list_windows();
-        let q = crate::db::normalize_vn(target);
-        let matched = if q.is_empty() {
-            unsafe {
-                let fg = GetForegroundWindow();
-                if fg.0.is_null() {
-                    None
-                } else {
-                    Some(WindowInfo {
-                        hwnd: fg.0 as isize,
-                        title: get_foreground_window_title(),
-                    })
-                }
-            }
-        } else {
-            wins.into_iter()
-                .find(|w| crate::db::normalize_vn(&w.title).contains(&q))
-        };
-        let Some(win) = matched else {
+        let Some(win) = find_window_by_query(target) else {
             return Err(format!("Không tìm thấy cửa sổ khớp với '{target}'."));
         };
         if act == "close" && !force_close_window && is_browser_window_title(&win.title) {
@@ -395,6 +471,46 @@ pub fn mouse_action(
     mouse_action_screen_px(action, tx, ty, button, delta)
 }
 
+pub fn mouse_drag_normalized(
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    button: &str,
+) -> Result<(i32, i32), String> {
+    #[cfg(windows)]
+    {
+        let (bx, by, bw, bh) = get_screen_bounds();
+        let sx = bx + ((x1.clamp(0.0, 1000.0) / 1000.0) * bw as f64).round() as i32;
+        let sy = by + ((y1.clamp(0.0, 1000.0) / 1000.0) * bh as f64).round() as i32;
+        let ex = bx + ((x2.clamp(0.0, 1000.0) / 1000.0) * bw as f64).round() as i32;
+        let ey = by + ((y2.clamp(0.0, 1000.0) / 1000.0) * bh as f64).round() as i32;
+        let (down_f, up_f) = match button.to_lowercase().as_str() {
+            "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        };
+        move_mouse_screen(sx, sy);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        send_mouse_input(down_f, 0, 0, 0);
+        let steps = 10;
+        for step in 1..=steps {
+            let t = step as f64 / steps as f64;
+            let cx = sx + ((ex - sx) as f64 * t).round() as i32;
+            let cy = sy + ((ey - sy) as f64 * t).round() as i32;
+            move_mouse_screen(cx, cy);
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        send_mouse_input(up_f, 0, 0, 0);
+        Ok((ex, ey))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x1, y1, x2, y2, button);
+        Err("Windows only".into())
+    }
+}
+
 pub fn mouse_action_screen_px(
     action: &str,
     tx: i32,
@@ -486,6 +602,7 @@ fn parse_vk(token: &str) -> Option<(VIRTUAL_KEY, bool)> {
         "space" => Some((VK_SPACE, false)),
         "backspace" | "back" => Some((VK_BACK, false)),
         "delete" | "del" => Some((VK_DELETE, true)),
+        "insert" | "ins" => Some((VK_INSERT, true)),
         "home" => Some((VK_HOME, true)),
         "end" => Some((VK_END, true)),
         "pgup" | "pageup" => Some((VK_PRIOR, true)),
@@ -494,6 +611,17 @@ fn parse_vk(token: &str) -> Option<(VIRTUAL_KEY, bool)> {
         "down" => Some((VK_DOWN, true)),
         "left" => Some((VK_LEFT, true)),
         "right" => Some((VK_RIGHT, true)),
+        "printscreen" | "prtsc" | "snapshot" => Some((VK_SNAPSHOT, true)),
+        "capslock" | "caps" => Some((VK_CAPITAL, false)),
+        "minus" | "-" => Some((VK_OEM_MINUS, false)),
+        "plus" | "equal" | "=" => Some((VK_OEM_PLUS, false)),
+        "comma" | "," => Some((VK_OEM_COMMA, false)),
+        "period" | "." => Some((VK_OEM_PERIOD, false)),
+        "slash" | "/" => Some((VK_OEM_2, false)),
+        "backslash" | "\\" => Some((VK_OEM_5, false)),
+        "semicolon" | ";" => Some((VK_OEM_1, false)),
+        "[" => Some((VK_OEM_4, false)),
+        "]" => Some((VK_OEM_6, false)),
         "f1" => Some((VK_F1, false)),
         "f2" => Some((VK_F2, false)),
         "f3" => Some((VK_F3, false)),
@@ -522,6 +650,16 @@ fn parse_vk(token: &str) -> Option<(VIRTUAL_KEY, bool)> {
         }
         _ => None,
     }
+}
+
+#[cfg(all(test, windows))]
+pub fn is_valid_key_combo(combo: &str) -> bool {
+    let parts: Vec<&str> = combo
+        .split('+')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    !parts.is_empty() && parts.iter().all(|p| parse_vk(p).is_some())
 }
 
 pub fn press_key_combo(combo: &str) -> Result<(), String> {
@@ -628,11 +766,13 @@ pub fn set_volume(action: &str, steps: u32, level: Option<u32>) -> Result<serde_
                 for _ in 0..50 {
                     send_vk(VK_VOLUME_DOWN, false, true);
                     send_vk(VK_VOLUME_DOWN, true, true);
+                    std::thread::sleep(std::time::Duration::from_millis(3));
                 }
                 let up_steps = (target + 1) / 2;
                 for _ in 0..up_steps {
                     send_vk(VK_VOLUME_UP, false, true);
                     send_vk(VK_VOLUME_UP, true, true);
+                    std::thread::sleep(std::time::Duration::from_millis(3));
                 }
             }
             _ => return Err(format!("Unknown volume action: {action}")),
@@ -789,22 +929,58 @@ fn find_shortcut_in_dir(dir: &Path, tokens: &[String], depth: usize) -> Option<P
 
 pub fn open_application(raw_name: &str, args: &str) -> Result<String, String> {
     let q = crate::db::normalize_vn(raw_name);
+    let special_dir = match q.as_str() {
+        "downloads" | "tai xuong" | "thu muc tai xuong" => dirs::download_dir(),
+        "desktop" | "man hinh chinh" => dirs::desktop_dir(),
+        "documents" | "tai lieu" | "thu muc tai lieu" => dirs::document_dir(),
+        _ => None,
+    };
+    if let Some(dir) = special_dir {
+        if dir.exists() {
+            shell_open(&dir.to_string_lossy(), args)?;
+            return Ok(format!("Đã mở thư mục {}", dir.display()));
+        }
+    }
+
+    // Focus already-running single-instance desktop apps immediately
+    if matches!(
+        q.as_str(),
+        "zalo" | "telegram" | "discord" | "spotify" | "steam" | "teams" | "microsoft teams"
+    ) {
+        if let Some(win) = find_window_by_query(&q) {
+            focus_window_hwnd(win.hwnd);
+            return Ok(format!("Đã đưa {} ra phía trước.", win.title));
+        }
+    }
+
     let alias = match q.as_str() {
         "chrome" | "google chrome" | "trinh duyet" => Some("chrome.exe"),
         "edge" | "microsoft edge" => Some("msedge.exe"),
         "notepad" | "ghi chu" => Some("notepad.exe"),
         "calc" | "calculator" | "may tinh" => Some("calc.exe"),
-        "explorer" | "file explorer" | "my computer" => Some("explorer.exe"),
+        "explorer" | "file explorer" | "my computer" | "thu muc" => Some("explorer.exe"),
         "cmd" | "command prompt" => Some("cmd.exe"),
         "powershell" => Some("powershell.exe"),
+        "terminal" | "windows terminal" | "wt" => Some("wt.exe"),
         "vscode" | "vs code" | "code" | "visual studio code" => Some("code.cmd"),
+        "cursor" => Some("cursor.cmd"),
         "taskmgr" | "task manager" => Some("taskmgr.exe"),
         "paint" | "mspaint" => Some("mspaint.exe"),
         "settings" | "cai dat" => Some("ms-settings:"),
+        "control panel" | "bang dieu khien" => Some("control.exe"),
+        "snipping tool" | "cong cu chup man hinh" => Some("ms-screenclip:"),
+        "microsoft store" | "store" => Some("ms-windows-store:"),
         "word" => Some("winword.exe"),
         "excel" => Some("excel.exe"),
+        "powerpoint" => Some("powerpnt.exe"),
+        "outlook" => Some("outlook.exe"),
         "spotify" => Some("spotify:"),
         "discord" => Some("discord:"),
+        "telegram" => Some("tg:"),
+        "steam" => Some("steam://open/main"),
+        "teams" | "microsoft teams" => Some("msteams:"),
+        "notion" => Some("notion:"),
+        "obsidian" => Some("obsidian:"),
         _ => None,
     };
     if let Some(target) = alias {

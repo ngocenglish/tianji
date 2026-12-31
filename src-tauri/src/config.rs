@@ -116,7 +116,7 @@ pub const DEFAULT_LOCAL_MODEL: &str = "qwen2.5:3b";
 pub const DEFAULT_LOCAL_VISION_MODEL: &str = "qwen2.5vl:3b";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "http://localhost:11434/v1";
 pub const DEFAULT_OPENAI_MODEL: &str = "qwen2.5:7b";
-pub const DEFAULT_READY_GREETING: &str = "Hệ thống Thiên Cơ đã sẵn sàng.";
+pub const DEFAULT_READY_GREETING: &str = "Hệ thống Thiên Cơ đã sẵn sàng, xin chủ nhân phân phó.";
 
 pub const ALLOWED_FEMALE_VOICES: &[&str] = &[
     "zh-CN-XiaoxiaoNeural",
@@ -243,6 +243,9 @@ pub struct StoredConfig {
     pub anthropic_api_key: String,
     pub anthropic_model: String,
     pub anthropic_supports_vision: bool,
+    pub grounder_base_url: String,
+    pub grounder_api_key: String,
+    pub grounder_model: String,
     pub voice: String,
     pub voice_style: String,
     pub ethereal_voice_effect: bool,
@@ -283,6 +286,9 @@ impl Default for StoredConfig {
             anthropic_api_key: String::new(),
             anthropic_model: DEFAULT_ANTHROPIC_MODEL.to_string(),
             anthropic_supports_vision: true,
+            grounder_base_url: String::new(),
+            grounder_api_key: String::new(),
+            grounder_model: String::new(),
             voice: DEFAULT_VOICE.to_string(),
             voice_style: "guofeng_zh".to_string(),
             ethereal_voice_effect: true,
@@ -328,6 +334,10 @@ pub struct TianjiConfig {
     pub masked_anthropic_api_key: String,
     pub anthropic_model: String,
     pub anthropic_supports_vision: bool,
+    pub grounder_base_url: String,
+    pub has_grounder_api_key: bool,
+    pub masked_grounder_api_key: String,
+    pub grounder_model: String,
     pub voice: String,
     pub voice_style: String,
     pub ethereal_voice_effect: bool,
@@ -371,6 +381,10 @@ pub struct TianjiConfigUpdate {
     pub clear_anthropic_api_key: Option<bool>,
     pub anthropic_model: Option<String>,
     pub anthropic_supports_vision: Option<bool>,
+    pub grounder_base_url: Option<String>,
+    pub grounder_api_key: Option<String>,
+    pub clear_grounder_api_key: Option<bool>,
+    pub grounder_model: Option<String>,
     pub voice: Option<String>,
     pub voice_style: Option<String>,
     pub ethereal_voice_effect: Option<bool>,
@@ -437,10 +451,19 @@ impl StoredConfig {
         std::env::var("ANTHROPIC_API_KEY").unwrap_or_default().trim().to_string()
     }
 
+    pub fn effective_grounder_key(&self) -> String {
+        let trimmed = self.grounder_api_key.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        std::env::var("GROUNDER_API_KEY").unwrap_or_default().trim().to_string()
+    }
+
     pub fn to_public(&self) -> TianjiConfig {
         let g_key = self.effective_gemini_key();
         let o_key = self.effective_openai_key();
         let a_key = self.effective_anthropic_key();
+        let gr_key = self.effective_grounder_key();
         TianjiConfig {
             llm_provider: self.llm_provider.clone(),
             local_model: self.local_model.clone(),
@@ -478,6 +501,10 @@ impl StoredConfig {
                 self.anthropic_model.clone()
             },
             anthropic_supports_vision: self.anthropic_supports_vision,
+            grounder_base_url: self.grounder_base_url.clone(),
+            has_grounder_api_key: !gr_key.is_empty(),
+            masked_grounder_api_key: mask_secret(&gr_key),
+            grounder_model: self.grounder_model.clone(),
             voice: sanitize_female_voice(&self.voice),
             voice_style: self.voice_style.clone(),
             ethereal_voice_effect: self.ethereal_voice_effect,
@@ -613,6 +640,20 @@ impl StoredConfig {
         if let Some(v) = u.anthropic_supports_vision {
             self.anthropic_supports_vision = v;
         }
+        if let Some(v) = u.grounder_base_url {
+            self.grounder_base_url = v.trim().to_string();
+        }
+        if u.clear_grounder_api_key.unwrap_or(false) {
+            self.grounder_api_key.clear();
+        } else if let Some(k) = u.grounder_api_key {
+            let trimmed = k.trim();
+            if !trimmed.is_empty() && !trimmed.contains("••••") {
+                self.grounder_api_key = trimmed.to_string();
+            }
+        }
+        if let Some(v) = u.grounder_model {
+            self.grounder_model = v.trim().to_string();
+        }
         if let Some(v) = u.voice {
             self.voice = sanitize_female_voice(&v);
         }
@@ -682,13 +723,15 @@ pub fn load_config() -> StoredConfig {
     let mut cfg: StoredConfig = serde_json::from_str(&raw).unwrap_or_default();
     let had_plaintext = [!cfg.api_key.trim().is_empty() && !cfg.api_key.trim().starts_with(DPAPI_PREFIX),
         !cfg.openai_api_key.trim().is_empty() && !cfg.openai_api_key.trim().starts_with(DPAPI_PREFIX),
-        !cfg.anthropic_api_key.trim().is_empty() && !cfg.anthropic_api_key.trim().starts_with(DPAPI_PREFIX)]
+        !cfg.anthropic_api_key.trim().is_empty() && !cfg.anthropic_api_key.trim().starts_with(DPAPI_PREFIX),
+        !cfg.grounder_api_key.trim().is_empty() && !cfg.grounder_api_key.trim().starts_with(DPAPI_PREFIX)]
         .into_iter()
         .any(|b| b);
 
     cfg.api_key = decrypt_secret(&cfg.api_key);
     cfg.openai_api_key = decrypt_secret(&cfg.openai_api_key);
     cfg.anthropic_api_key = decrypt_secret(&cfg.anthropic_api_key);
+    cfg.grounder_api_key = decrypt_secret(&cfg.grounder_api_key);
     cfg.voice = sanitize_female_voice(&cfg.voice);
     if cfg.wake_phrases.is_empty() {
         cfg.wake_phrases = default_wake_phrases();
@@ -708,6 +751,7 @@ pub fn save_config(cfg: &StoredConfig) -> Result<(), String> {
     sealed.api_key = encrypt_secret(&cfg.api_key)?;
     sealed.openai_api_key = encrypt_secret(&cfg.openai_api_key)?;
     sealed.anthropic_api_key = encrypt_secret(&cfg.anthropic_api_key)?;
+    sealed.grounder_api_key = encrypt_secret(&cfg.grounder_api_key)?;
     let json = serde_json::to_string_pretty(&sealed)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
     fs::write(&path, json).map_err(|e| format!("Failed to write config: {e}"))

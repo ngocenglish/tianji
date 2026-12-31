@@ -284,7 +284,7 @@ pub async fn run_anthropic_loop(
     let mut final_raw = String::new();
     let mut already_spoken = false;
 
-    for _hop in 0..10 {
+    for _hop in 0..12 {
         let mut text_out = String::new();
         let mut blocks: Vec<Value> = Vec::new();
         let mut tool_uses: Vec<(String, String, Value)> = Vec::new();

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildWakeGreeting,
   DEFAULT_WAKE_PHRASES,
   matchWakePhrase,
   normalizeVietnamese,
@@ -96,4 +97,24 @@ test("replyParser handles CJK detection and empty/plain Vietnamese responses", (
   const thinkStripped = splitZhAndVi("<think>reasoning</think>谨遵主命。 ||VI|| Tuân lệnh.");
   assert.equal(thinkStripped.spokenZh, "谨遵主命。");
   assert.equal(thinkStripped.viSubtitle, "Tuân lệnh.");
+});
+
+test("buildWakeGreeting only asks for commands on first wake, then replies 'Có tôi.'", () => {
+  const firstVi = buildWakeGreeting(true, "guofeng_vi");
+  assert.equal(firstVi.spoken, "Hệ thống Thiên Cơ đã sẵn sàng, xin chủ nhân phân phó.");
+
+  const nextVi = buildWakeGreeting(false, "guofeng_vi");
+  assert.equal(nextVi.spoken, "Có tôi.");
+  assert.equal(nextVi.display, "Có tôi.");
+
+  const firstZh = buildWakeGreeting(true, "guofeng_zh");
+  assert.equal(firstZh.spoken, "天机系统已就绪，请主人吩咐。");
+  assert.equal(firstZh.viSubtitle, "Hệ thống Thiên Cơ đã sẵn sàng, xin chủ nhân phân phó.");
+
+  const nextZh = buildWakeGreeting(false, "guofeng_zh");
+  assert.equal(nextZh.spoken, "我在。");
+  assert.equal(nextZh.viSubtitle, "Có tôi.");
+
+  const nextBilingual = buildWakeGreeting(false, "guofeng_bilingual");
+  assert.equal(nextBilingual.spoken, "Có tôi.");
 });

@@ -436,35 +436,57 @@ export class TianjiLiveClient {
 
   startScreenVision(intervalMs = 1500): void {
     if (!this.running || this.visionTimer !== null) return;
-    const safeInterval = Math.max(800, Math.min(5000, intervalMs));
+    const baseInterval = Math.max(800, Math.min(5000, intervalMs));
     this.lastFrameHash = "";
+    let inFlight = false;
+    let staticStreak = 0;
+
+    const scheduleNext = () => {
+      if (!this.running || this.visionTimer === null) return;
+      const nextDelay =
+        staticStreak >= 3 ? Math.min(4000, Math.round(baseInterval * 1.8)) : baseInterval;
+      this.visionTimer = window.setTimeout(() => {
+        void pushFrame();
+      }, nextDelay);
+    };
 
     const pushFrame = async () => {
       if (!this.running || !this.session) return;
+      if (inFlight) {
+        scheduleNext();
+        return;
+      }
+      inFlight = true;
       try {
         const frame = await window.tianji.captureScreenFrame(44_000);
-        if (frame.hash === this.lastFrameHash) return;
-        this.lastFrameHash = frame.hash;
-        await this.session.send({
-          event_type: "input.video.append",
-          data: frame.base64,
-          mime_type: "image/jpeg"
-        });
+        if (frame.hash !== this.lastFrameHash) {
+          this.lastFrameHash = frame.hash;
+          staticStreak = 0;
+          await this.session.send({
+            event_type: "input.video.append",
+            data: frame.base64,
+            mime_type: "image/jpeg"
+          });
+        } else {
+          staticStreak = Math.min(staticStreak + 1, 10);
+        }
       } catch {
         // Skip transient capture errors
+      } finally {
+        inFlight = false;
+        scheduleNext();
       }
     };
 
-    void pushFrame();
-    this.visionTimer = window.setInterval(() => {
+    this.visionTimer = window.setTimeout(() => {
       void pushFrame();
-    }, safeInterval);
+    }, 50);
     this.callbacks.onVisionChange(true);
   }
 
   stopScreenVision(): void {
     if (this.visionTimer !== null) {
-      window.clearInterval(this.visionTimer);
+      window.clearTimeout(this.visionTimer);
       this.visionTimer = null;
     }
     this.callbacks.onVisionChange(false);
@@ -482,7 +504,8 @@ export class TianjiLiveClient {
   async sendWakeGreeting(
     greetingText: string,
     heardPhrase?: string,
-    voiceStyle: VoiceStyle = "guofeng_vi"
+    voiceStyle: VoiceStyle = "guofeng_vi",
+    isFirstWake = true
   ): Promise<void> {
     if (!this.session) return;
     const cleanGreeting = greetingText.trim();
@@ -490,7 +513,13 @@ export class TianjiLiveClient {
     this.callbacks.onActivity?.();
 
     let prompt: string;
-    if (voiceStyle === "guofeng_zh") {
+    if (!isFirstWake) {
+      if (voiceStyle === "guofeng_zh") {
+        prompt = `主人再次呼唤了唤醒词“${heardPhrase ?? "天机"}”。请只用极简短的古风中文回答两个字：“我在。”，不要重复“请主人吩咐”。`;
+      } else {
+        prompt = `Chủ nhân vừa gọi lại khẩu lệnh "${heardPhrase ?? "đánh thức"}". Hãy đáp ngắn gọn ĐÚNG 2 chữ "Có tôi." bằng giọng nữ tự nhiên, tuyệt đối KHÔNG lặp lại "xin chủ nhân phân phó".`;
+      }
+    } else if (voiceStyle === "guofeng_zh") {
       prompt = `主人刚刚呼唤了唤醒词“${heardPhrase ?? "天机"}”。请立刻用古风中文庄重回答：“天机系统已就绪，请主人吩咐。”`;
     } else if (voiceStyle === "guofeng_bilingual") {
       prompt = `Chủ nhân vừa gọi khẩu lệnh "${heardPhrase ?? "đánh thức"}". Hãy đáp ngay bằng giọng cổ phong Trung–Việt: mở đầu bằng "天机在此 — " rồi nối ngay câu "${cleanGreeting}".`;

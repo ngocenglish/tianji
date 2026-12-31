@@ -1,4 +1,7 @@
-use super::desktop::{get_foreground_window_title, get_screen_bounds, strip_invisible_chars};
+use super::desktop::{
+    find_window_by_query, focus_window_hwnd, get_foreground_non_tianji_window,
+    get_foreground_window_title, get_screen_bounds, strip_invisible_chars,
+};
 use super::MarkedElement;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -7,9 +10,12 @@ use image::{imageops::FilterType, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(windows)]
-use windows::core::BSTR;
+use windows::core::{BSTR, VARIANT};
 #[cfg(windows)]
 use windows::Win32::Foundation::HWND;
 #[cfg(windows)]
@@ -27,24 +33,36 @@ use windows::Win32::System::SystemInformation::{
 };
 #[cfg(windows)]
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, TreeScope_Descendants,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
-    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
+    CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+    ToggleState_On, TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_HyperlinkControlTypeId,
+    UIA_InvokePatternId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId, UIA_TabItemControlTypeId,
+    UIA_TogglePatternId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
 };
-#[cfg(windows)]
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenContextResult {
+    pub snapshot_id: String,
     pub base64: String,
     pub byte_length: usize,
     pub width: u32,
     pub height: u32,
     pub hash: String,
     pub active_window: String,
+    pub elements: Vec<MarkedElement>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSnapshotResult {
+    pub snapshot_id: String,
+    pub active_window: String,
+    pub hwnd: isize,
     pub elements: Vec<MarkedElement>,
 }
 
@@ -187,19 +205,57 @@ fn draw_som_badge(img: &mut RgbImage, x: i32, y: i32, id: usize) {
 }
 
 #[cfg(windows)]
-fn collect_uia_elements(sw: i32, sh: i32) -> Vec<MarkedElement> {
+pub(crate) unsafe fn build_interactive_uia_condition(
+    auto: &IUIAutomation,
+) -> windows::core::Result<IUIAutomationCondition> {
+    let type_ids = [
+        UIA_ButtonControlTypeId,
+        UIA_EditControlTypeId,
+        UIA_MenuItemControlTypeId,
+        UIA_ListItemControlTypeId,
+        UIA_TabItemControlTypeId,
+        UIA_HyperlinkControlTypeId,
+        UIA_CheckBoxControlTypeId,
+        UIA_RadioButtonControlTypeId,
+        UIA_ComboBoxControlTypeId,
+        UIA_TreeItemControlTypeId,
+        UIA_DocumentControlTypeId,
+    ];
+    let mut cond = auto.CreatePropertyCondition(
+        UIA_ControlTypePropertyId,
+        &VARIANT::from(type_ids[0].0 as i32),
+    )?;
+    for cid in &type_ids[1..] {
+        let next =
+            auto.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(cid.0 as i32))?;
+        cond = auto.CreateOrCondition(&cond, &next)?;
+    }
+    Ok(cond)
+}
+
+#[cfg(windows)]
+fn collect_uia_elements(
+    sw: i32,
+    sh: i32,
+    target_hwnd: Option<isize>,
+    snapshot_id: &str,
+) -> Vec<MarkedElement> {
     let mut out = Vec::new();
+    let Some(hwnd_val) = target_hwnd.or_else(|| get_foreground_non_tianji_window().map(|w| w.hwnd))
+    else {
+        return out;
+    };
+    if hwnd_val == 0 {
+        return out;
+    }
     unsafe {
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let init_ok = hr.is_ok();
         let res = (|| -> windows::core::Result<()> {
-            let fg = GetForegroundWindow();
-            if fg.0.is_null() {
-                return Ok(());
-            }
+            let fg = HWND(hwnd_val as *mut _);
             let auto: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
             let root: IUIAutomationElement = auto.ElementFromHandle(fg)?;
-            let cond = auto.CreateTrueCondition()?;
+            let cond = build_interactive_uia_condition(&auto)?;
             let mut id_counter = 1usize;
 
             if let Ok(found) = root.FindAll(TreeScope_Descendants, &cond) {
@@ -212,6 +268,9 @@ fn collect_uia_elements(sw: i32, sh: i32) -> Vec<MarkedElement> {
                         let Ok(el) = found.GetElement(i) else {
                             continue;
                         };
+                        if el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+                            continue;
+                        }
                         let Ok(ctype) = el.CurrentControlType() else {
                             continue;
                         };
@@ -259,21 +318,93 @@ fn collect_uia_elements(sw: i32, sh: i32) -> Vec<MarkedElement> {
                                         .chars()
                                         .take(60)
                                         .collect();
+                                    let automation_id: String = el
+                                        .CurrentAutomationId()
+                                        .map(|b: BSTR| strip_invisible_chars(&b.to_string()))
+                                        .unwrap_or_default()
+                                        .trim()
+                                        .chars()
+                                        .take(48)
+                                        .collect();
+                                    let enabled =
+                                        el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+                                    let mut actions = Vec::new();
+                                    let mut value_preview = String::new();
+                                    if el
+                                        .GetCurrentPatternAs::<IUIAutomationInvokePattern>(
+                                            UIA_InvokePatternId,
+                                        )
+                                        .is_ok()
+                                    {
+                                        actions.push("invoke".to_string());
+                                    }
+                                    if let Ok(vp) = el
+                                        .GetCurrentPatternAs::<IUIAutomationValuePattern>(
+                                            UIA_ValuePatternId,
+                                        )
+                                    {
+                                        actions.push("set_value".to_string());
+                                        if let Ok(v) = vp.CurrentValue() {
+                                            value_preview = strip_invisible_chars(&v.to_string())
+                                                .trim()
+                                                .chars()
+                                                .take(40)
+                                                .collect();
+                                        }
+                                    }
+                                    if let Ok(tp) = el
+                                        .GetCurrentPatternAs::<IUIAutomationTogglePattern>(
+                                            UIA_TogglePatternId,
+                                        )
+                                    {
+                                        actions.push("toggle".to_string());
+                                        if value_preview.is_empty() {
+                                            if let Ok(st) = tp.CurrentToggleState() {
+                                                value_preview = if st == ToggleState_On {
+                                                    "checked".into()
+                                                } else {
+                                                    "unchecked".into()
+                                                };
+                                            }
+                                        }
+                                    }
+                                    if el
+                                        .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                                            UIA_SelectionItemPatternId,
+                                        )
+                                        .is_ok()
+                                    {
+                                        actions.push("select".to_string());
+                                    }
+                                    if el
+                                        .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                                            UIA_ExpandCollapsePatternId,
+                                        )
+                                        .is_ok()
+                                    {
+                                        actions.push("expand".to_string());
+                                    }
                                     let cx = rect.left + w / 2;
                                     let cy = rect.top + h / 2;
                                     let nx = ((cx as f64 / sw.max(1) as f64) * 1000.0).round() as i32;
                                     let ny = ((cy as f64 / sh.max(1) as f64) * 1000.0).round() as i32;
-                                    if !name.is_empty() || tn == "Edit" {
+                                    if !name.is_empty() || tn == "Edit" || !automation_id.is_empty() {
                                         out.push(MarkedElement {
                                             id: id_counter,
+                                            ref_id: format!("@{snapshot_id}:e{id_counter}"),
                                             name,
                                             control_type: tn.to_string(),
+                                            automation_id,
+                                            value_preview,
+                                            actions,
+                                            enabled,
                                             x: nx.clamp(0, 1000),
                                             y: ny.clamp(0, 1000),
                                             screen_x: cx,
                                             screen_y: cy,
                                             w,
                                             h,
+                                            hwnd: hwnd_val,
                                         });
                                         id_counter += 1;
                                     }
@@ -293,9 +424,108 @@ fn collect_uia_elements(sw: i32, sh: i32) -> Vec<MarkedElement> {
     out
 }
 
-pub fn capture_screen_context(include_som: bool) -> Result<ScreenContextResult, String> {
+pub fn capture_desktop_snapshot_only(
+    target_window: Option<&str>,
+) -> Result<DesktopSnapshotResult, String> {
+    #[cfg(windows)]
+    {
+        let (_, _, sw, sh) = get_screen_bounds();
+        let target = if let Some(q) = target_window.map(str::trim).filter(|s| !s.is_empty()) {
+            find_window_by_query(q)
+                .ok_or_else(|| format!("Không tìm thấy cửa sổ khớp với '{q}'."))?
+        } else {
+            get_foreground_non_tianji_window()
+                .ok_or_else(|| "Không có cửa sổ ứng dụng nào đang mở.".to_string())?
+        };
+        let snapshot_id = format!("s{}", SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed));
+        let elements = collect_uia_elements(sw, sh, Some(target.hwnd), &snapshot_id);
+        Ok(DesktopSnapshotResult {
+            snapshot_id,
+            active_window: target.title,
+            hwnd: target.hwnd,
+            elements,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target_window;
+        Err("Windows only".into())
+    }
+}
+
+pub fn quick_screen_hash() -> String {
     #[cfg(windows)]
     unsafe {
+        let (_, _, sw, sh) = get_screen_bounds();
+        let hdc_screen = GetDC(HWND(std::ptr::null_mut()));
+        let hdc_mem = CreateCompatibleDC(hdc_screen);
+        let hbm = CreateCompatibleBitmap(hdc_screen, sw, sh);
+        let old = SelectObject(hdc_mem, hbm);
+        let _ = BitBlt(hdc_mem, 0, 0, sw, sh, hdc_screen, 0, 0, SRCCOPY);
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: sw,
+                biHeight: -sh,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bgra = vec![0u8; (sw * sh * 4) as usize];
+        GetDIBits(
+            hdc_mem,
+            hbm,
+            0,
+            sh as u32,
+            Some(bgra.as_mut_ptr() as *mut _),
+            &mut bi,
+            DIB_RGB_COLORS,
+        );
+        SelectObject(hdc_mem, old);
+        let _ = DeleteObject(hbm);
+        let _ = DeleteDC(hdc_mem);
+        ReleaseDC(HWND(std::ptr::null_mut()), hdc_screen);
+
+        let mut hash_acc: u64 = 14695981039346656037;
+        for b in bgra.iter().step_by(256) {
+            hash_acc ^= *b as u64;
+            hash_acc = hash_acc.wrapping_mul(1099511628211);
+        }
+        format!("{hash_acc:016x}")
+    }
+    #[cfg(not(windows))]
+    {
+        "0".to_string()
+    }
+}
+
+pub fn capture_screen_context(include_som: bool) -> Result<ScreenContextResult, String> {
+    capture_screen_context_for_window(include_som, None)
+}
+
+pub fn capture_screen_context_for_window(
+    include_som: bool,
+    target_window: Option<&str>,
+) -> Result<ScreenContextResult, String> {
+    #[cfg(windows)]
+    unsafe {
+        let snapshot_id = format!("s{}", SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed));
+        let mut target_hwnd: Option<isize> = None;
+        if let Some(q) = target_window.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(win) = find_window_by_query(q) {
+                if focus_window_hwnd(win.hwnd) {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+                target_hwnd = Some(win.hwnd);
+            }
+        }
+        if target_hwnd.is_none() {
+            target_hwnd = get_foreground_non_tianji_window().map(|w| w.hwnd);
+        }
+
         let (_, _, sw, sh) = get_screen_bounds();
         let hdc_screen = GetDC(HWND(std::ptr::null_mut()));
         let hdc_mem = CreateCompatibleDC(hdc_screen);
@@ -341,9 +571,11 @@ pub fn capture_screen_context(include_som: bool) -> Result<ScreenContextResult, 
         let target_h = ((sh as u64 * target_w as u64) / sw.max(1) as u64) as u32;
         let mut resized = image::imageops::resize(&rgb, target_w, target_h, FilterType::Triangle);
 
-        let active_window = get_foreground_window_title();
+        let active_window = get_foreground_non_tianji_window()
+            .map(|w| w.title)
+            .unwrap_or_else(get_foreground_window_title);
         let elements = if include_som {
-            let els = collect_uia_elements(sw, sh);
+            let els = collect_uia_elements(sw, sh, target_hwnd, &snapshot_id);
             for el in &els {
                 let bx = ((el.screen_x as f64 / sw.max(1) as f64) * target_w as f64).round() as i32;
                 let by = ((el.screen_y as f64 / sh.max(1) as f64) * target_h as f64).round() as i32;
@@ -366,6 +598,7 @@ pub fn capture_screen_context(include_som: bool) -> Result<ScreenContextResult, 
         }
 
         Ok(ScreenContextResult {
+            snapshot_id,
             byte_length: jpeg_bytes.len(),
             base64: BASE64.encode(&jpeg_bytes),
             width: target_w,
@@ -377,18 +610,39 @@ pub fn capture_screen_context(include_som: bool) -> Result<ScreenContextResult, 
     }
     #[cfg(not(windows))]
     {
-        let _ = include_som;
+        let _ = (include_som, target_window);
         Err("Windows only".into())
     }
 }
 
 pub fn format_elements_table(elements: &[MarkedElement]) -> String {
     if elements.is_empty() {
-        return "Không tìm thấy phần tử UIA nào.".into();
+        return "Không tìm thấy phần tử UIA nào (hãy dùng visual_click nếu app không hỗ trợ UIA).".into();
     }
     elements
         .iter()
-        .map(|e| format!("[{}] {}: \"{}\" @ ({},{})", e.id, e.control_type, e.name, e.x, e.y))
+        .map(|e| {
+            let tag = if e.ref_id.is_empty() {
+                format!("[{}]", e.id)
+            } else {
+                format!("[{}]", e.ref_id)
+            };
+            let act_str = if e.actions.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", e.actions.join("/"))
+            };
+            let val_str = if e.value_preview.is_empty() {
+                String::new()
+            } else {
+                format!(" val=\"{}\"", e.value_preview)
+            };
+            let dis_str = if e.enabled { "" } else { " [disabled]" };
+            format!(
+                "{tag} {}: \"{}\"{act_str}{val_str}{dis_str} @ ({},{})",
+                e.control_type, e.name, e.x, e.y
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }

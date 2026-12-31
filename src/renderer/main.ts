@@ -7,8 +7,10 @@ import type {
   TianjiConfig
 } from "../shared/types";
 import {
+  buildWakeGreeting,
   DEFAULT_READY_GREETING,
-  DEFAULT_WAKE_PHRASES
+  DEFAULT_WAKE_PHRASES,
+  type WakeGreetingPayload
 } from "../shared/wakeMatcher";
 import { Armillary3DOrb } from "./armillary3d";
 import { GuofengAvatarStage } from "./guofengAvatar";
@@ -105,6 +107,10 @@ let currentConfig: TianjiConfig = {
   maskedAnthropicApiKey: "",
   anthropicModel: "claude-sonnet-4-5",
   anthropicSupportsVision: true,
+  grounderBaseUrl: "",
+  hasGrounderApiKey: false,
+  maskedGrounderApiKey: "",
+  grounderModel: "",
   voice: "zh-CN-XiaoxiaoNeural",
   voiceStyle: "guofeng_zh",
   etherealVoiceEffect: true,
@@ -131,6 +137,7 @@ let wakeStatus: WakeListenerStatus = "off";
 let wakeProgress = 0;
 let wakeResumeTimer: number | null = null;
 let autoSleepTimer: number | null = null;
+let hasGreetedOnce = false;
 let isKilledState = false;
 let activeConfirmId: string | null = null;
 
@@ -330,12 +337,20 @@ function speakAssistantText(text: string): void {
   }
 }
 
-function speakWakeGreeting(): void {
-  const greeting =
-    currentConfig.voiceStyle === "guofeng_zh"
-      ? "天机系统已就绪，请主人吩咐。"
-      : currentConfig.readyGreeting;
-  speakAssistantText(greeting);
+function consumeWakeGreeting(): { isFirst: boolean; payload: WakeGreetingPayload } {
+  const isFirst = !hasGreetedOnce;
+  hasGreetedOnce = true;
+  return {
+    isFirst,
+    payload: buildWakeGreeting(isFirst, currentConfig.voiceStyle, currentConfig.readyGreeting)
+  };
+}
+
+function speakWakeGreeting(payload?: WakeGreetingPayload): void {
+  const resolved =
+    payload ??
+    buildWakeGreeting(!hasGreetedOnce, currentConfig.voiceStyle, currentConfig.readyGreeting);
+  speakAssistantText(resolved.spoken);
 }
 
 function scheduleWakeResume(delayMs = 800): void {
@@ -415,7 +430,6 @@ async function runProviderTextTurn(value: string): Promise<void> {
 
   if (currentConfig.llmProvider === "gemini" && !currentConfig.hasApiKey) {
     showNotice("Hãy nạp Gemini API Key (hoặc chuyển sang PC Cục bộ / OpenAI-Compatible / Claude) tại tab Linh Thạch.");
-    speakWakeGreeting();
     return;
   }
   if (currentConfig.llmProvider === "anthropic" && !currentConfig.hasAnthropicApiKey) {
@@ -659,21 +673,17 @@ const wakeListener = new WakeWordListener({
       void awakenWithGreeting(phrase);
     } else {
       showDrawer();
-      const isZh = currentConfig.voiceStyle === "guofeng_zh";
-      const displayText = isZh
-        ? "天机系统已就绪，请主人吩咐。"
-        : currentConfig.readyGreeting;
-      const viSub = isZh ? currentConfig.readyGreeting : undefined;
+      const { payload } = consumeWakeGreeting();
       appendOrUpdateTranscript(
         {
           id: `wake-model-${Date.now()}`,
           source: "model",
-          text: displayText,
+          text: payload.display,
           final: true
         },
-        viSub
+        payload.viSubtitle
       );
-      speakWakeGreeting();
+      speakWakeGreeting(payload);
       showNotice("Chưa có Gemini API Key — đã phản hồi sẵn sàng cục bộ. Hãy nạp khóa ở tab Linh Thạch để điều khiển máy tính bằng AI.");
       scheduleWakeResume(2600);
     }
@@ -748,20 +758,17 @@ async function awakenWithGreeting(heardPhrase?: string): Promise<void> {
       final: true
     });
     if (currentConfig.autoGreetOnAwaken) {
-      const isZh = currentConfig.voiceStyle === "guofeng_zh";
-      const displayText = isZh
-        ? "天机系统已就绪，请主人吩咐。"
-        : currentConfig.readyGreeting;
+      const { payload } = consumeWakeGreeting();
       appendOrUpdateTranscript(
         {
           id: `wake-model-${Date.now()}`,
           source: "model",
-          text: displayText,
+          text: payload.display,
           final: true
         },
-        isZh ? currentConfig.readyGreeting : undefined
+        payload.viSubtitle
       );
-      speakWakeGreeting();
+      speakWakeGreeting(payload);
     } else {
       wakeListener.setMode("command");
       void wakeListener.resume(currentConfig.wakePhrases);
@@ -770,6 +777,7 @@ async function awakenWithGreeting(heardPhrase?: string): Promise<void> {
     return;
   }
 
+  const { isFirst, payload } = consumeWakeGreeting();
   try {
     const useEdgeTts = isEdgeVoiceId(currentConfig.voice);
     await liveClient.connect(
@@ -779,15 +787,16 @@ async function awakenWithGreeting(heardPhrase?: string): Promise<void> {
     );
     if (currentConfig.autoGreetOnAwaken && liveClient.isConnected()) {
       await liveClient.sendWakeGreeting(
-        currentConfig.readyGreeting,
+        payload.display,
         heardPhrase,
-        currentConfig.voiceStyle
+        currentConfig.voiceStyle,
+        isFirst
       );
     }
     resetAutoSleepTimer();
   } catch {
     if (currentConfig.autoGreetOnAwaken) {
-      speakWakeGreeting();
+      speakWakeGreeting(payload);
     }
     scheduleWakeResume(1500);
   }

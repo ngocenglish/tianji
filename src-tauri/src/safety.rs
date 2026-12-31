@@ -2,6 +2,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -135,6 +136,21 @@ struct InnerSafety {
 pub struct SafetyController {
     inner: Mutex<InnerSafety>,
     pending_confirms: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    acting_count: AtomicUsize,
+    last_acted_at: Mutex<Option<Instant>>,
+}
+
+pub struct ActingGuard<'a> {
+    ctrl: &'a SafetyController,
+}
+
+impl<'a> Drop for ActingGuard<'a> {
+    fn drop(&mut self) {
+        self.ctrl.acting_count.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(mut g) = self.ctrl.last_acted_at.lock() {
+            *g = Some(Instant::now());
+        }
+    }
 }
 
 impl Default for SafetyController {
@@ -152,7 +168,28 @@ impl SafetyController {
                 last_cursor: None,
             }),
             pending_confirms: Mutex::new(HashMap::new()),
+            acting_count: AtomicUsize::new(0),
+            last_acted_at: Mutex::new(None),
         }
+    }
+
+    pub fn begin_acting(&self) -> ActingGuard<'_> {
+        self.acting_count.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut g) = self.last_acted_at.lock() {
+            *g = Some(Instant::now());
+        }
+        ActingGuard { ctrl: self }
+    }
+
+    pub fn is_recently_acting(&self) -> bool {
+        if self.acting_count.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        self.last_acted_at
+            .lock()
+            .ok()
+            .and_then(|g| g.map(|t| t.elapsed() <= Duration::from_secs(3)))
+            .unwrap_or(false)
     }
 
     pub fn is_killed(&self) -> bool {
@@ -296,5 +333,12 @@ mod tests {
         assert!(sc.assert_active().is_err());
         sc.reset();
         assert!(!sc.is_killed());
+
+        assert!(!sc.is_recently_acting());
+        {
+            let _guard = sc.begin_acting();
+            assert!(sc.is_recently_acting());
+        }
+        assert!(sc.is_recently_acting());
     }
 }
