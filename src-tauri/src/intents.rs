@@ -687,7 +687,7 @@ pub async fn try_execute_fast_intent(
                 vi_subtitle,
                 tools_executed: vec!["local_clock".into()],
                 emotion: Some("gentle".into()),
-                already_spoken: false,
+                already_spoken: false, needs_confirmation: false,
             })
         }
 
@@ -717,7 +717,7 @@ pub async fn try_execute_fast_intent(
                 vi_subtitle,
                 tools_executed: vec!["set_volume".into()],
                 emotion: Some("focused".into()),
-                already_spoken: false,
+                already_spoken: false, needs_confirmation: false,
             })
         }
 
@@ -748,7 +748,7 @@ pub async fn try_execute_fast_intent(
                         vi_subtitle,
                         tools_executed: vec!["media_control".into()],
                         emotion: Some("happy".into()),
-                        already_spoken: false,
+                        already_spoken: false, needs_confirmation: false,
                     }
                 });
             } else {
@@ -768,7 +768,7 @@ pub async fn try_execute_fast_intent(
                 vi_subtitle,
                 tools_executed: vec!["media_control".into()],
                 emotion: Some("focused".into()),
-                already_spoken: false,
+                already_spoken: false, needs_confirmation: false,
             })
         }
 
@@ -790,7 +790,7 @@ pub async fn try_execute_fast_intent(
                         vi_subtitle,
                         tools_executed: vec!["browser_tab_action".into()],
                         emotion: Some("curious".into()),
-                        already_spoken: false,
+                        already_spoken: false, needs_confirmation: false,
                     }
                 });
             } else {
@@ -810,7 +810,7 @@ pub async fn try_execute_fast_intent(
                 vi_subtitle,
                 tools_executed: vec!["browser_tab_action".into()],
                 emotion: Some("proud".into()),
-                already_spoken: false,
+                already_spoken: false, needs_confirmation: false,
             })
         }
 
@@ -842,7 +842,7 @@ pub async fn try_execute_fast_intent(
                 vi_subtitle,
                 tools_executed: vec!["play_youtube".into()],
                 emotion: Some("happy".into()),
-                already_spoken: false,
+                already_spoken: false, needs_confirmation: false,
             })
         }
 
@@ -868,7 +868,7 @@ pub async fn try_execute_fast_intent(
                 vi_subtitle,
                 tools_executed: vec!["open_application".into()],
                 emotion: Some("happy".into()),
-                already_spoken: false,
+                already_spoken: false, needs_confirmation: false,
             })
         }
 
@@ -894,7 +894,7 @@ pub async fn try_execute_fast_intent(
                 vi_subtitle,
                 tools_executed: vec!["browser_navigate".into()],
                 emotion: Some("happy".into()),
-                already_spoken: false,
+                already_spoken: false, needs_confirmation: false,
             })
         }
 
@@ -916,7 +916,7 @@ pub async fn try_execute_fast_intent(
                     vi_subtitle,
                     tools_executed: vec!["manage_window".into()],
                     emotion: Some("curious".into()),
-                    already_spoken: false,
+                    already_spoken: false, needs_confirmation: false,
                 });
             }
             let (zh, vi) = match action.as_str() {
@@ -934,7 +934,7 @@ pub async fn try_execute_fast_intent(
                 vi_subtitle,
                 tools_executed: vec!["manage_window".into()],
                 emotion: Some("focused".into()),
-                already_spoken: false,
+                already_spoken: false, needs_confirmation: false,
             })
         }
 
@@ -960,7 +960,7 @@ pub async fn try_execute_fast_intent(
                 vi_subtitle,
                 tools_executed: vec!["keyboard_action".into()],
                 emotion: Some("focused".into()),
-                already_spoken: false,
+                already_spoken: false, needs_confirmation: false,
             })
         }
 
@@ -987,7 +987,7 @@ pub async fn try_execute_fast_intent(
                 vi_subtitle,
                 tools_executed: vec!["mouse_action".into()],
                 emotion: Some("focused".into()),
-                already_spoken: false,
+                already_spoken: false, needs_confirmation: false,
             })
         }
 
@@ -1008,6 +1008,15 @@ pub async fn try_execute_fast_intent(
             )
             .await;
             if !res.ok {
+                if res.error.as_deref() == Some("AWAITING_VOICE_CONFIRMATION") {
+                    if let Some(pending) = tool_ctx.safety.peek_pending_voice_action() {
+                        return Some(crate::llm::build_pending_confirm_result(
+                            cfg,
+                            &pending,
+                            Vec::new(),
+                        ));
+                    }
+                }
                 let err = res
                     .error
                     .unwrap_or_else(|| "Không thực hiện được lệnh nguồn máy tính.".into());
@@ -1018,7 +1027,7 @@ pub async fn try_execute_fast_intent(
                     vi_subtitle,
                     tools_executed: vec!["system_power".into()],
                     emotion: Some("gentle".into()),
-                    already_spoken: false,
+                    already_spoken: false, needs_confirmation: false,
                 });
             }
             let msg_vi = res
@@ -1044,7 +1053,7 @@ pub async fn try_execute_fast_intent(
                 vi_subtitle,
                 tools_executed: vec!["system_power".into()],
                 emotion: Some("focused".into()),
-                already_spoken: false,
+                already_spoken: false, needs_confirmation: false,
             })
         }
 
@@ -1070,7 +1079,7 @@ pub async fn try_execute_fast_intent(
                 vi_subtitle,
                 tools_executed: vec!["keyboard_action".into()],
                 emotion: Some("gentle".into()),
-                already_spoken: false,
+                already_spoken: false, needs_confirmation: false,
             })
         }
 
@@ -1094,7 +1103,7 @@ pub async fn try_execute_fast_intent(
                 vi_subtitle,
                 tools_executed: vec!["get_system_info".into()],
                 emotion: Some("focused".into()),
-                already_spoken: false,
+                already_spoken: false, needs_confirmation: false,
             })
         }
     }

@@ -138,6 +138,7 @@ let wakeProgress = 0;
 let wakeResumeTimer: number | null = null;
 let autoSleepTimer: number | null = null;
 let hasGreetedOnce = false;
+let awaitingVoiceConfirm = false;
 let isKilledState = false;
 let activeConfirmId: string | null = null;
 
@@ -382,6 +383,7 @@ function endOpenAIVoiceSession(): void {
   openaiMuted = false;
   openaiVisionOn = false;
   openaiBusy = false;
+  awaitingVoiceConfirm = false;
   overlayCanvas.setVisionActive(false);
   btnVision.classList.remove("active-jade");
   btnVision.textContent = "Thiên Nhãn";
@@ -438,6 +440,7 @@ async function runProviderTextTurn(value: string): Promise<void> {
   }
 
   openaiBusy = true;
+  awaitingVoiceConfirm = false;
   streamedChunkCount = 0;
   if (openaiVoiceActive) wakeListener.pause();
   setAssistantState("acting");
@@ -450,6 +453,7 @@ async function runProviderTextTurn(value: string): Promise<void> {
       value,
       openaiVisionOn && (activeProviderSupportsVision() || currentConfig.skydiveMode !== "off")
     );
+    awaitingVoiceConfirm = Boolean(res.needsConfirmation);
     playedMusic = res.toolsExecuted.includes("play_youtube");
     mediaControlled = res.toolsExecuted.some(
       (t) => t === "play_youtube" || t === "media_control"
@@ -484,15 +488,24 @@ async function runProviderTextTurn(value: string): Promise<void> {
     }
   } finally {
     openaiBusy = false;
-    // Single-Turn Safety: return to wake mode AFTER Xiaoxiao finishes speaking!
+    // Keep voice listening open when awaiting hands-free Yes/No confirmation!
     if (openaiVoiceActive) {
-      if (playedMusic) {
-        showNotice("Đang phát nhạc — gọi \"Tiểu Cơ\" / \"Tiểu Linh\" hoặc nhấn Alt+Space để ra lệnh tiếp.");
-      }
-      if (currentState === "speaking" || !resAlreadyQuiet) {
-        pendingSingleTurnEnd = true;
+      if (awaitingVoiceConfirm) {
+        pendingSingleTurnEnd = false;
+        if (currentState !== "speaking" && resAlreadyQuiet && !openaiMuted) {
+          setAssistantState("listening");
+          wakeListener.setMode("command");
+          void wakeListener.resume(currentConfig.wakePhrases);
+        }
       } else {
-        endOpenAIVoiceSession();
+        if (playedMusic) {
+          showNotice("Đang phát nhạc — gọi \"Tiểu Cơ\" / \"Tiểu Linh\" hoặc nhấn Alt+Space để ra lệnh tiếp.");
+        }
+        if (currentState === "speaking" || !resAlreadyQuiet) {
+          pendingSingleTurnEnd = true;
+        } else {
+          endOpenAIVoiceSession();
+        }
       }
     }
   }
@@ -611,7 +624,12 @@ const wakeListener = new WakeWordListener({
   onCommandHeard: (transcript) => {
     if (!openaiVoiceActive || isKilledState || openaiBusy) return;
     const lower = transcript.toLowerCase();
-    if (/^(tạm biệt|tạm nghỉ|nghỉ ngơi|ngủ đi|thu trận|tắt đi|thôi nhé|thôi được rồi|dừng nghe|không cần nữa|cảm ơn nhé?)\b/i.test(lower.trim())) {
+    if (
+      !awaitingVoiceConfirm &&
+      /^(tạm biệt|tạm nghỉ|nghỉ ngơi|ngủ đi|thu trận|tắt đi|thôi nhé|thôi được rồi|dừng nghe|không cần nữa|cảm ơn nhé?)\b/i.test(
+        lower.trim()
+      )
+    ) {
       sfx.playRest();
       endOpenAIVoiceSession();
       return;

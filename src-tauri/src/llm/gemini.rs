@@ -1,5 +1,5 @@
 use super::prompt::{extract_emotion_tag, requires_tool_action, split_zh_and_vi};
-use super::{LlmState, TextCommandFallbackResult};
+use super::{build_pending_confirm_result, LlmState, TextCommandFallbackResult};
 use crate::config::StoredConfig;
 use crate::tools::{all_tool_definitions, execute_tool, ToolContext};
 use crate::util::{http_client, truncate_chars};
@@ -148,6 +148,11 @@ pub async fn run_gemini_loop(
         let mut fn_res_parts = Vec::new();
         for (fname, fargs) in calls {
             let tr = execute_tool(app, tool_ctx, cfg.confirm_sensitive_actions, &fname, &fargs).await;
+            if tr.error.as_deref() == Some("AWAITING_VOICE_CONFIRMATION") {
+                if let Some(pending) = tool_ctx.safety.peek_pending_voice_action() {
+                    return Ok(build_pending_confirm_result(cfg, &pending, tools_executed));
+                }
+            }
             tools_executed.push(fname.clone());
             fn_res_parts.push(json!({
                 "functionResponse": {
@@ -184,5 +189,6 @@ pub async fn run_gemini_loop(
         tools_executed,
         emotion,
         already_spoken: false,
+        needs_confirmation: false,
     })
 }

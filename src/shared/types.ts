@@ -257,6 +257,7 @@ export interface TextCommandFallbackResult {
   toolsExecuted: string[];
   emotion?: string;
   alreadySpoken?: boolean;
+  needsConfirmation?: boolean;
 }
 
 export interface TianjiBridge {

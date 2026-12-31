@@ -2,7 +2,7 @@ use super::prompt::{
     emit_speech_sentences, extract_emotion_tag, is_reasoning_model, parse_prompt_tool_calls,
     requires_tool_action, split_zh_and_vi, strip_thinking_tags,
 };
-use super::{LlmState, OpenAITestResult, TextCommandFallbackResult};
+use super::{build_pending_confirm_result, LlmState, OpenAITestResult, TextCommandFallbackResult};
 use crate::config::StoredConfig;
 use crate::tools::{execute_tool, format_prompt_tools_guide, to_openai_tools_for_model, ToolContext};
 use crate::util::{http_client, truncate_chars};
@@ -297,6 +297,11 @@ pub async fn run_openai_loop(
             };
             let tool_res =
                 execute_tool(app, tool_ctx, cfg.confirm_sensitive_actions, fn_name, &args).await;
+            if tool_res.error.as_deref() == Some("AWAITING_VOICE_CONFIRMATION") {
+                if let Some(pending) = tool_ctx.safety.peek_pending_voice_action() {
+                    return Ok(build_pending_confirm_result(cfg, &pending, tools_executed));
+                }
+            }
             tools_executed.push(fn_name.to_string());
             let raw_json = serde_json::to_string(&json!({
                 "ok": tool_res.ok,
@@ -349,6 +354,7 @@ pub async fn run_openai_loop(
         tools_executed,
         emotion,
         already_spoken,
+        needs_confirmation: false,
     })
 }
 

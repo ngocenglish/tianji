@@ -1,5 +1,5 @@
 use super::prompt::{emit_speech_sentences, extract_emotion_tag, requires_tool_action, split_zh_and_vi};
-use super::{LlmState, OpenAITestResult, TextCommandFallbackResult};
+use super::{build_pending_confirm_result, LlmState, OpenAITestResult, TextCommandFallbackResult};
 use crate::config::StoredConfig;
 use crate::tools::{execute_tool, to_anthropic_tools, ToolContext};
 use crate::util::{http_client, truncate_chars};
@@ -374,6 +374,11 @@ pub async fn run_anthropic_loop(
         let mut result_blocks = Vec::new();
         for (tu_id, fname, fargs) in tool_uses {
             let tr = execute_tool(app, tool_ctx, cfg.confirm_sensitive_actions, &fname, &fargs).await;
+            if tr.error.as_deref() == Some("AWAITING_VOICE_CONFIRMATION") {
+                if let Some(pending) = tool_ctx.safety.peek_pending_voice_action() {
+                    return Ok(build_pending_confirm_result(cfg, &pending, tools_executed));
+                }
+            }
             tools_executed.push(fname.clone());
             let raw_json = serde_json::to_string(&json!({
                 "ok": tr.ok,
@@ -418,6 +423,7 @@ pub async fn run_anthropic_loop(
         tools_executed,
         emotion,
         already_spoken,
+        needs_confirmation: false,
     })
 }
 

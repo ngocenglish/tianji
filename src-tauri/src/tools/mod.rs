@@ -5,14 +5,14 @@ use crate::ext_bridge::{
     ensure_browser_ready, BrowserBackend, ExtensionBridge,
 };
 use crate::interpreter;
-use crate::safety::{classify_command, CommandTier, SafetyController};
+use crate::safety::{classify_command, CommandTier, PendingVoiceAction, SafetyController};
 use crate::win_native::{self, parse_element_ref, MarkedElement};
 use crate::youtube;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 #[cfg(windows)]
@@ -100,6 +100,26 @@ pub async fn execute_tool(
     name: &str,
     args: &Value,
 ) -> ToolExecutionResult {
+    execute_tool_with_bypass(app, ctx, confirm_sensitive, false, name, args).await
+}
+
+pub async fn execute_tool_confirmed(
+    app: &AppHandle,
+    ctx: &Arc<ToolContext>,
+    name: &str,
+    args: &Value,
+) -> ToolExecutionResult {
+    execute_tool_with_bypass(app, ctx, false, true, name, args).await
+}
+
+async fn execute_tool_with_bypass(
+    app: &AppHandle,
+    ctx: &Arc<ToolContext>,
+    confirm_sensitive: bool,
+    bypass_confirm: bool,
+    name: &str,
+    args: &Value,
+) -> ToolExecutionResult {
     if let Err(e) = ctx.safety.assert_active() {
         return ToolExecutionResult {
             ok: false,
@@ -111,7 +131,7 @@ pub async fn execute_tool(
     let _acting_guard = ctx.safety.begin_acting();
 
     let _ = app.emit("agent:progress", format!("Đang thi pháp: {name}..."));
-    let res = execute_tool_inner(app, ctx, confirm_sensitive, name, args).await;
+    let res = execute_tool_inner(app, ctx, confirm_sensitive, bypass_confirm, name, args).await;
     let detail = if res.ok {
         res.data
             .as_ref()
@@ -125,10 +145,40 @@ pub async fn execute_tool(
     res
 }
 
+fn request_voice_confirmation(
+    ctx: &ToolContext,
+    tool_name: &str,
+    args: &Value,
+    summary_vi: String,
+    question_vi: String,
+    question_zh: String,
+) -> ToolExecutionResult {
+    ctx.safety.set_pending_voice_action(PendingVoiceAction {
+        tool_name: tool_name.to_string(),
+        args: args.clone(),
+        summary_vi: summary_vi.clone(),
+        question_vi: question_vi.clone(),
+        question_zh: question_zh.clone(),
+        created_at: Instant::now(),
+    });
+    ToolExecutionResult {
+        ok: false,
+        data: Some(json!({
+            "awaitingVoiceConfirmation": true,
+            "summaryVi": summary_vi,
+            "questionVi": question_vi,
+            "questionZh": question_zh
+        })),
+        error: Some("AWAITING_VOICE_CONFIRMATION".into()),
+        screen_frame_base64: None,
+    }
+}
+
 async fn execute_tool_inner(
     app: &AppHandle,
     ctx: &Arc<ToolContext>,
     confirm_sensitive: bool,
+    bypass_confirm: bool,
     name: &str,
     args: &Value,
 ) -> ToolExecutionResult {
@@ -982,7 +1032,15 @@ async fn execute_tool_inner(
             };
             let mut results = Vec::new();
             for step in &r.steps {
-                let step_res = Box::pin(execute_tool_inner(app, ctx, confirm_sensitive, &step.tool, &step.args)).await;
+                let step_res = Box::pin(execute_tool_inner(
+                    app,
+                    ctx,
+                    confirm_sensitive,
+                    bypass_confirm,
+                    &step.tool,
+                    &step.args,
+                ))
+                .await;
                 results.push(json!({ "tool": step.tool, "ok": step_res.ok }));
             }
             ok(json!({ "routine": r.name, "steps": results }))
@@ -1060,37 +1118,16 @@ async fn execute_tool_inner(
             let timeout = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(25);
             match interpreter::classify_code(lang, code) {
                 CommandTier::Blocked => err("Đoạn mã bị Phong Ấn An Toàn chặn vì chứa thao tác nguy hiểm/nhạy cảm.".into()),
-                CommandTier::Confirm if confirm_sensitive => {
-                    let (req, rx) = ctx.safety.create_confirm_request(
-                        &format!("Ấn Thẩm Duyệt ({lang})"),
-                        "Thiên Cơ xin phép chủ nhân trước khi thực thi đoạn mã tự động hóa này:",
-                        code,
-                    );
-                    let _ = app.emit("overlay:confirm-request", &req);
-                    let approved = tokio::time::timeout(Duration::from_secs(60), rx)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or(false);
-                    if !approved {
-                        return err("Chủ nhân đã từ chối hoặc hết hạn thẩm duyệt.".into());
-                    }
-                    let l = lang.to_string();
-                    let c = code.to_string();
-                    let w = cwd.map(|s| s.to_string());
-                    match tokio::task::spawn_blocking(move || interpreter::run_code(&l, &c, w.as_deref(), timeout))
-                        .await
-                        .map_err(|e| e.to_string())
-                    {
-                        Ok(Ok(r)) => ToolExecutionResult {
-                            ok: r.ok,
-                            data: Some(serde_json::to_value(&r).unwrap_or(json!({}))),
-                            error: if r.ok { None } else { Some(r.stderr) },
-                            screen_frame_base64: None,
-                        },
-                        Ok(Err(e)) => err(e),
-                        Err(e) => err(e),
-                    }
+                CommandTier::Confirm if confirm_sensitive && !bypass_confirm => {
+                    let preview: String = code.trim().chars().take(80).collect();
+                    request_voice_confirmation(
+                        ctx,
+                        "run_code",
+                        args,
+                        format!("Chạy mã {lang}: {preview}"),
+                        format!("Chủ nhân có chắc chắn muốn chạy đoạn mã {lang} này không? Hãy nói 'Có' để xác nhận hoặc 'Không' để hủy."),
+                        format!("主人确定要运行这段 {lang} 脚本吗？请说确定或取消。"),
+                    )
                 }
                 _ => {
                     let l = lang.to_string();
@@ -1121,22 +1158,16 @@ async fn execute_tool_inner(
             if interpreter::is_protected_path(path) {
                 return err("Đường dẫn thuộc vùng hệ thống/bảo mật được bảo vệ.".into());
             }
-            if interpreter::file_ops_needs_confirm(action) && confirm_sensitive {
+            if interpreter::file_ops_needs_confirm(action) && confirm_sensitive && !bypass_confirm {
                 let summary = format!("{action} -> {path}{}", dest.map(|d| format!(" => {d}")).unwrap_or_default());
-                let (req, rx) = ctx.safety.create_confirm_request(
-                    "Ấn Thẩm Duyệt (Tệp tin)",
-                    "Thiên Cơ xin phép chủ nhân thực hiện thao tác tệp tin này:",
-                    &summary,
+                return request_voice_confirmation(
+                    ctx,
+                    "file_ops",
+                    args,
+                    summary,
+                    format!("Chủ nhân có chắc chắn muốn {action} tệp '{path}' không? Hãy nói 'Có' hoặc 'Không'."),
+                    "主人确定要执行此文件操作吗？请说确定或取消。".to_string(),
                 );
-                let _ = app.emit("overlay:confirm-request", &req);
-                let approved = tokio::time::timeout(Duration::from_secs(60), rx)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or(false);
-                if !approved {
-                    return err("Chủ nhân đã từ chối thao tác tệp tin.".into());
-                }
             }
             match interpreter::file_ops(action, path, content, dest) {
                 Ok(v) => ok(v),
@@ -1160,37 +1191,51 @@ async fn execute_tool_inner(
                 action.as_str(),
                 "shutdown" | "restart" | "hibernate" | "sign_out" | "logoff"
             );
-            let need_confirm = always_confirm || (action == "sleep" && confirm_sensitive);
+            let need_confirm =
+                !bypass_confirm && (always_confirm || (action == "sleep" && confirm_sensitive));
 
             if need_confirm {
-                let summary = match action.as_str() {
-                    "shutdown" => format!(
-                        "Tắt máy Windows sau {} giây (hãy lưu các tệp đang mở).",
-                        delay_seconds.unwrap_or(15)
+                let delay = delay_seconds.unwrap_or(15);
+                let (summary_vi, question_vi, question_zh) = match action.as_str() {
+                    "shutdown" => (
+                        format!("Tắt máy Windows sau {delay} giây"),
+                        format!("Chủ nhân có chắc chắn muốn tắt máy sau {delay} giây không? Hãy nói 'Có' để xác nhận hoặc 'Không' để hủy."),
+                        format!("主人确定要在{delay}秒后关闭电脑吗？请说确定或取消。"),
                     ),
-                    "restart" => format!(
-                        "Khởi động lại Windows sau {} giây.",
-                        delay_seconds.unwrap_or(15)
+                    "restart" => (
+                        format!("Khởi động lại Windows sau {delay} giây"),
+                        format!("Chủ nhân có chắc chắn muốn khởi động lại máy sau {delay} giây không? Hãy nói 'Có' để xác nhận hoặc 'Không' để hủy."),
+                        format!("主人确定要在{delay}秒后重启电脑吗？请说确定或取消。"),
                     ),
-                    "hibernate" => "Đưa máy vào chế độ ngủ đông (Hibernate).".to_string(),
-                    "sleep" => "Đưa máy vào chế độ ngủ (Sleep).".to_string(),
-                    "sign_out" | "logoff" => "Đăng xuất tài khoản Windows hiện tại.".to_string(),
-                    _ => format!("system_power({action})"),
+                    "hibernate" => (
+                        "Ngủ đông máy tính (Hibernate)".to_string(),
+                        "Chủ nhân có chắc chắn muốn đưa máy vào chế độ ngủ đông không? Hãy nói 'Có' hoặc 'Không'.".to_string(),
+                        "主人确定要让电脑进入休眠吗？请说确定或取消。".to_string(),
+                    ),
+                    "sleep" => (
+                        "Đưa máy vào chế độ ngủ (Sleep)".to_string(),
+                        "Chủ nhân có chắc chắn muốn cho máy ngủ không? Hãy nói 'Có' hoặc 'Không'.".to_string(),
+                        "主人确定要让电脑睡眠吗？请说确定或取消。".to_string(),
+                    ),
+                    "sign_out" | "logoff" => (
+                        "Đăng xuất tài khoản Windows".to_string(),
+                        "Chủ nhân có chắc chắn muốn đăng xuất Windows không? Hãy nói 'Có' hoặc 'Không'.".to_string(),
+                        "主人确定要注销当前账号吗？请说确定或取消。".to_string(),
+                    ),
+                    _ => (
+                        format!("system_power({action})"),
+                        "Chủ nhân có chắc chắn muốn thực hiện lệnh nguồn này không?".to_string(),
+                        "主人确定要执行此电源操作吗？".to_string(),
+                    ),
                 };
-                let (req, rx) = ctx.safety.create_confirm_request(
-                    "Ấn Thẩm Duyệt (Nguồn Hệ Thống)",
-                    "Thiên Cơ xin xác nhận trực tiếp từ chủ nhân trước khi thực hiện thao tác nguồn này:",
-                    &summary,
+                return request_voice_confirmation(
+                    ctx,
+                    "system_power",
+                    args,
+                    summary_vi,
+                    question_vi,
+                    question_zh,
                 );
-                let _ = app.emit("overlay:confirm-request", &req);
-                let approved = tokio::time::timeout(Duration::from_secs(60), rx)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or(false);
-                if !approved {
-                    return err("Chủ nhân đã từ chối hoặc hết hạn xác nhận thao tác nguồn máy tính.".into());
-                }
             }
 
             let act_owned = action.clone();
@@ -1208,25 +1253,16 @@ async fn execute_tool_inner(
             let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
             match classify_command(cmd_str) {
                 CommandTier::Blocked => err("Lệnh bị Phong Ấn An Toàn chặn vì rủi ro phá hủy hoặc nhạy cảm.".into()),
-                CommandTier::Confirm if confirm_sensitive => {
-                    let (req, rx) = ctx.safety.create_confirm_request(
-                        "Ấn Thẩm Duyệt",
-                        "Thiên Cơ xin phép chủ nhân trước khi thi triển lệnh PowerShell này:",
-                        cmd_str,
-                    );
-                    let _ = app.emit("overlay:confirm-request", &req);
-                    let approved = tokio::time::timeout(Duration::from_secs(60), rx)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or(false);
-                    if !approved {
-                        return err("Chủ nhân đã từ chối hoặc hết hạn thẩm duyệt.".into());
-                    }
-                    let owned = cmd_str.to_string();
-                    tokio::task::spawn_blocking(move || run_ps_command(&owned))
-                        .await
-                        .unwrap_or_else(|e| err(e.to_string()))
+                CommandTier::Confirm if confirm_sensitive && !bypass_confirm => {
+                    let preview: String = cmd_str.trim().chars().take(80).collect();
+                    request_voice_confirmation(
+                        ctx,
+                        "run_safe_command",
+                        args,
+                        format!("Chạy lệnh PowerShell: {preview}"),
+                        format!("Chủ nhân có chắc chắn muốn chạy lệnh \"{preview}\" không? Hãy nói 'Có' hoặc 'Không'."),
+                        "主人确定要执行此 PowerShell 指令吗？请说确定或取消。".to_string(),
+                    )
                 }
                 _ => {
                     let owned = cmd_str.to_string();

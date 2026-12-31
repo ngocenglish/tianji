@@ -1,6 +1,6 @@
 {
   "name": "tianji",
-  "version": "2.7.1",
+  "version": "2.7.2",
   "type": "module",
   "private": true,
   "description": "TianJi (天机) — Windows Guofeng Personal AI Assistant & Computer-Use Agent (Tauri v2 + Rust + Chrome MV3 Extension + SQLite)",

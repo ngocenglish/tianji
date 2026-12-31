@@ -8,7 +8,8 @@ pub use anthropic::test_anthropic_connection;
 pub use openai::test_openai_connection;
 
 use crate::config::{sanitize_female_voice, StoredConfig};
-use crate::tools::{execute_tool, ToolContext};
+use crate::safety::{classify_voice_confirmation, PendingVoiceAction, VoiceConfirmDecision};
+use crate::tools::{execute_tool, execute_tool_confirmed, ToolContext};
 use crate::util::http_client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,7 +20,7 @@ use tauri::{AppHandle, Emitter};
 pub const OLLAMA_API_ORIGIN: &str = "http://127.0.0.1:11434";
 pub const OLLAMA_OPENAI_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TextCommandFallbackResult {
     pub reply: String,
@@ -29,6 +30,35 @@ pub struct TextCommandFallbackResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub emotion: Option<String>,
     pub already_spoken: bool,
+    #[serde(default)]
+    pub needs_confirmation: bool,
+}
+
+pub fn build_pending_confirm_result(
+    cfg: &StoredConfig,
+    pending: &PendingVoiceAction,
+    mut tools_executed: Vec<String>,
+) -> TextCommandFallbackResult {
+    tools_executed.push(format!("{}_confirm", pending.tool_name));
+    let (reply, vi_subtitle) = match cfg.voice_style.as_str() {
+        "guofeng_zh" => (
+            pending.question_zh.clone(),
+            Some(pending.question_vi.clone()),
+        ),
+        "guofeng_bilingual" => (
+            format!("请确认 — {}", pending.question_vi),
+            Some(pending.question_vi.clone()),
+        ),
+        _ => (pending.question_vi.clone(), None),
+    };
+    TextCommandFallbackResult {
+        reply,
+        vi_subtitle,
+        tools_executed,
+        emotion: Some("curious".into()),
+        already_spoken: false,
+        needs_confirmation: true,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,7 +159,77 @@ pub async fn run_text_turn(
             tools_executed: Vec::new(),
             emotion: Some("gentle".into()),
             already_spoken: false,
+            needs_confirmation: false,
         });
+    }
+
+    // 0. Short-circuit pending hands-free voice confirmation ("Có" / "Chắc chắn" / "Không" / "Hủy")
+    if let Some(pending) = tool_ctx.safety.take_pending_voice_action() {
+        match classify_voice_confirmation(trimmed) {
+            VoiceConfirmDecision::Approve => {
+                let res =
+                    execute_tool_confirmed(app, tool_ctx, &pending.tool_name, &pending.args).await;
+                let msg_vi = if res.ok {
+                    res.data
+                        .as_ref()
+                        .and_then(|d| d.get("message"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("Đã thực hiện: {}.", pending.summary_vi))
+                } else {
+                    res.error
+                        .clone()
+                        .unwrap_or_else(|| "Không thực hiện được thao tác đã xác nhận.".into())
+                };
+                let zh = if res.ok {
+                    "谨遵主命，已依嘱执行完毕。"
+                } else {
+                    "禀主人，执行过程中出现异常。"
+                };
+                let (reply, vi_subtitle) = match cfg.voice_style.as_str() {
+                    "guofeng_zh" => (zh.to_string(), Some(msg_vi)),
+                    "guofeng_bilingual" => (format!("{zh} — {msg_vi}"), Some(msg_vi)),
+                    _ => (msg_vi, None),
+                };
+                let summary = tool_ctx.db.record_turn(
+                    turn_start.elapsed().as_millis() as u64,
+                    "voice_confirm",
+                    1,
+                );
+                let _ = app.emit("telemetry:updated", &summary);
+                return Ok(TextCommandFallbackResult {
+                    reply,
+                    vi_subtitle,
+                    tools_executed: vec![pending.tool_name],
+                    emotion: Some(if res.ok { "focused" } else { "curious" }.into()),
+                    already_spoken: false,
+                    needs_confirmation: false,
+                });
+            }
+            VoiceConfirmDecision::Deny => {
+                let msg_vi = format!("Đã hủy thao tác: {}.", pending.summary_vi);
+                let (reply, vi_subtitle) = match cfg.voice_style.as_str() {
+                    "guofeng_zh" => ("谨遵主命，已取消此操作。".to_string(), Some(msg_vi)),
+                    "guofeng_bilingual" => (format!("谨遵主命 — {msg_vi}"), Some(msg_vi)),
+                    _ => (msg_vi, None),
+                };
+                let summary = tool_ctx.db.record_turn(
+                    turn_start.elapsed().as_millis() as u64,
+                    "voice_cancel",
+                    0,
+                );
+                let _ = app.emit("telemetry:updated", &summary);
+                return Ok(TextCommandFallbackResult {
+                    reply,
+                    vi_subtitle,
+                    tools_executed: Vec::new(),
+                    emotion: Some("gentle".into()),
+                    already_spoken: false,
+                    needs_confirmation: false,
+                });
+            }
+            VoiceConfirmDecision::Unrelated => {}
+        }
     }
 
     // 1. 0ms Fast-Path SQLite Routine Match
@@ -155,6 +255,7 @@ pub async fn run_text_turn(
             tools_executed: executed,
             emotion: Some("happy".into()),
             already_spoken: false,
+            needs_confirmation: false,
         });
     }
 
