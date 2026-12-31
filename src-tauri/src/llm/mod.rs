@@ -5,6 +5,7 @@ pub mod openai;
 pub mod prompt;
 
 pub use anthropic::test_anthropic_connection;
+pub use gemini::test_gemini_connection;
 pub use openai::test_openai_connection;
 
 use crate::config::{sanitize_female_voice, StoredConfig};
@@ -369,7 +370,7 @@ pub async fn run_text_turn(
                 OLLAMA_OPENAI_BASE_URL,
                 "",
                 &cfg.local_vision_model,
-                cfg.local_supports_tools,
+                false,
                 true,
                 &system_prompt,
                 trimmed,
@@ -585,6 +586,88 @@ pub async fn get_local_ollama_status(active_model: &str) -> LocalOllamaStatus {
             },
         },
     }
+}
+
+pub async fn pull_local_ollama_model(app: &AppHandle, model: &str) -> Result<String, String> {
+    use futures_util::StreamExt;
+
+    let clean_model = model.trim();
+    if clean_model.is_empty() || clean_model.chars().any(|c| c.is_whitespace()) {
+        return Err("Tên model Ollama không hợp lệ (không được để trống hoặc chứa khoảng trắng).".into());
+    }
+
+    let _ = app.emit(
+        "ollama:pull-progress",
+        format!("Đang kết nối Ollama để tải {clean_model}..."),
+    );
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("Không khởi tạo được HTTP client: {e}"))?;
+
+    let resp = client
+        .post(format!("{OLLAMA_API_ORIGIN}/api/pull"))
+        .json(&json!({ "name": clean_model, "stream": true }))
+        .send()
+        .await
+        .map_err(|e| format!("Không kết nối được Ollama ({OLLAMA_API_ORIGIN}): {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "Ollama HTTP {status}: {}",
+            crate::util::truncate_chars(&body, 200)
+        ));
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_status = String::new();
+
+    while let Some(chunk_res) = stream.next().await {
+        let bytes = chunk_res.map_err(|e| format!("Lỗi đọc luồng tải Ollama: {e}"))?;
+        buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(nl) = buf.find('\n') {
+            let line = buf[..nl].trim().to_string();
+            buf.drain(..=nl);
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let Some(err) = v.get("error").and_then(|x| x.as_str()) {
+                return Err(format!("Ollama báo lỗi tải {clean_model}: {err}"));
+            }
+            let status = v
+                .get("status")
+                .and_then(|x| x.as_str())
+                .unwrap_or("đang tải")
+                .to_string();
+            let completed = v.get("completed").and_then(|x| x.as_u64()).unwrap_or(0);
+            let total = v.get("total").and_then(|x| x.as_u64()).unwrap_or(0);
+            let status_changed = status != last_status;
+            if status_changed || last_emit.elapsed() >= Duration::from_millis(180) {
+                let msg = if total > 0 {
+                    let pct = ((completed as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as u32;
+                    let done_gb = completed as f64 / 1_000_000_000.0;
+                    let tot_gb = total as f64 / 1_000_000_000.0;
+                    format!("Đang tải {clean_model} · {pct}% ({done_gb:.1}/{tot_gb:.1} GB)")
+                } else {
+                    format!("Ollama ({clean_model}): {status}")
+                };
+                let _ = app.emit("ollama:pull-progress", msg);
+                last_status = status;
+                last_emit = Instant::now();
+            }
+        }
+    }
+
+    let _ = app.emit("ollama:pull-progress", format!("Đã tải xong {clean_model}!"));
+    Ok(format!("Đã tải xong model {clean_model} trên Ollama!"))
 }
 
 #[cfg(test)]

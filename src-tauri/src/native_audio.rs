@@ -431,6 +431,7 @@ impl NativeAudioController {
             let mut last_vad_retry = Instant::now();
             let mut pending_16k: Vec<f32> = Vec::with_capacity(2048);
             let mut ptt_buf: Vec<f32> = Vec::new();
+            let mut pending_cmd: Option<Vec<f32>> = None;
             let mut last_amp_emit = Instant::now();
             let stt_busy = Arc::new(AtomicBool::new(false));
             let mut last_mode = String::from("wake");
@@ -444,7 +445,7 @@ impl NativeAudioController {
                     if let Ok(mut g) = ctrl_w.lock() {
                         let tail_active = g
                             .tts_ended_at
-                            .map(|t| t.elapsed() < Duration::from_millis(500))
+                            .map(|t| t.elapsed() < Duration::from_millis(250))
                             .unwrap_or(false);
                         let flush = g.flush_ptt;
                         g.flush_ptt = false;
@@ -479,7 +480,22 @@ impl NativeAudioController {
                     rnnoise.reset();
                     pending_16k.clear();
                     dec_buf.clear();
+                    pending_cmd = None;
                     continue;
+                }
+
+                if mode == "command" && !stt_busy.load(Ordering::SeqCst) {
+                    if let Some(seg) = pending_cmd.take() {
+                        dispatch_stt(
+                            app.clone(),
+                            "command".into(),
+                            seg,
+                            cfg_store.clone(),
+                            stt.clone(),
+                            db.clone(),
+                            stt_busy.clone(),
+                        );
+                    }
                 }
 
                 if mode != last_mode {
@@ -552,7 +568,7 @@ impl NativeAudioController {
                 }
                 let aligned_raw: Vec<f32> = pending_16k.drain(..usable).collect();
 
-                let vad_input = if neural_filter {
+                let vad_base = if neural_filter {
                     let (denoised, _vad_prob) = rnnoise.process_16k(&aligned_raw);
                     if denoised.len() == aligned_raw.len() {
                         denoised
@@ -563,6 +579,22 @@ impl NativeAudioController {
                     aligned_raw.clone()
                 };
 
+                // Gentle USB-mic AGC applied ONLY to VAD gating (aligned_raw stays untouched for ASR)
+                let vad_rms = {
+                    let sq: f64 = vad_base.iter().map(|&x| (x as f64) * (x as f64)).sum();
+                    (sq / vad_base.len().max(1) as f64).sqrt() as f32
+                };
+                let vad_gain = if vad_rms > 0.0015 && vad_rms < 0.05 {
+                    (0.05 / vad_rms).min(4.0)
+                } else {
+                    1.0
+                };
+                let vad_input: Vec<f32> = if vad_gain > 1.05 {
+                    vad_base.iter().map(|&x| (x * vad_gain).clamp(-1.0, 1.0)).collect()
+                } else {
+                    vad_base
+                };
+
                 // 4. Silero VAD segmentation on denoised stream, slicing exact paired clean audio
                 let Some(ref mut vad_eng) = vad else {
                     continue;
@@ -571,28 +603,29 @@ impl NativeAudioController {
 
                 let media_active = media_w.load(Ordering::Relaxed);
                 let min_len = if mode == "command" {
-                    if media_active { 7_200 } else { 5_600 }
+                    if media_active { 5_600 } else { 4_000 }
                 } else {
-                    4_200
+                    3_600
                 };
-                let min_rms = if media_active { 0.032 } else { 0.014 };
+                let min_rms = if media_active { 0.020 } else { 0.006 };
 
                 for clean_slice in completed_list {
                     let sq: f64 = clean_slice.iter().map(|&x| (x as f64) * (x as f64)).sum();
                     let seg_rms = (sq / clean_slice.len().max(1) as f64).sqrt() as f32;
-                    if clean_slice.len() >= min_len
-                        && seg_rms >= min_rms
-                        && !stt_busy.load(Ordering::SeqCst)
-                    {
-                        dispatch_stt(
-                            app.clone(),
-                            mode.clone(),
-                            clean_slice,
-                            cfg_store.clone(),
-                            stt.clone(),
-                            db.clone(),
-                            stt_busy.clone(),
-                        );
+                    if clean_slice.len() >= min_len && seg_rms >= min_rms {
+                        if !stt_busy.load(Ordering::SeqCst) {
+                            dispatch_stt(
+                                app.clone(),
+                                mode.clone(),
+                                clean_slice,
+                                cfg_store.clone(),
+                                stt.clone(),
+                                db.clone(),
+                                stt_busy.clone(),
+                            );
+                        } else if mode == "command" {
+                            pending_cmd = Some(clean_slice);
+                        }
                     }
                 }
             }
@@ -634,21 +667,26 @@ fn dispatch_stt(
         let stt_ms = start.elapsed().as_millis() as u64;
         busy.store(false, Ordering::SeqCst);
 
-        if let Ok(out) = res {
-            let trimmed = out.text.trim();
-            if !trimmed.is_empty() {
-                if mode == "command" {
-                    db.record_stt_latency(stt_ms, &out.engine);
+        match res {
+            Ok(out) => {
+                let trimmed = out.text.trim();
+                if !trimmed.is_empty() {
+                    if mode == "command" {
+                        db.record_stt_latency(stt_ms, &out.engine);
+                    }
+                    let _ = app.emit(
+                        "stt:utterance",
+                        SttUtteranceEvent {
+                            mode,
+                            text: trimmed.to_string(),
+                            engine: out.engine,
+                            stt_ms,
+                        },
+                    );
                 }
-                let _ = app.emit(
-                    "stt:utterance",
-                    SttUtteranceEvent {
-                        mode,
-                        text: trimmed.to_string(),
-                        engine: out.engine,
-                        stt_ms,
-                    },
-                );
+            }
+            Err(e) => {
+                eprintln!("[TianJi STT] transcribe failed ({mode}): {e}");
             }
         }
     });

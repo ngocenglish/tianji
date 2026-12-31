@@ -26,9 +26,9 @@
       <canvas id="astrolabe-canvas" class="hidden" width="292" height="292"></canvas>
       <div id="orb-status-pill">
         <span id="orb-status-dot"></span>
-        <span id="orb-status-label">TĨNH TỌA</span>
+        <span id="orb-status-label" aria-live="polite">TĨNH TỌA</span>
       </div>
-      <button id="drawer-toggle-btn" type="button" title="Mở / đóng TianJi Quyển">卷</button>
+      <button id="drawer-toggle-btn" type="button" title="Mở / đóng TianJi Quyển" aria-label="Mở hoặc đóng bảng điều khiển Thiên Cơ">卷</button>
     </div>
 
     <!-- 3D Perspective Unfurling Xuan-Paper Scroll Drawer (TianJi Quyển) -->
@@ -96,9 +96,9 @@
               </div>
             </div>
             <div class="header-actions">
-              <button id="btn-test-array" class="icon-btn" type="button" title="Thử Linh Trận 3D">✦</button>
-              <button id="btn-hide-tray" class="icon-btn" type="button" title="Ẩn hoàn toàn về khay hệ thống (gọi lại bằng Alt+Space)">⎯</button>
-              <button id="btn-close-drawer" class="icon-btn" type="button" title="Cuộn lại">✕</button>
+              <button id="btn-test-array" class="icon-btn" type="button" title="Thử Linh Trận 3D" aria-label="Thử hiệu ứng Linh Trận 3D">✦</button>
+              <button id="btn-hide-tray" class="icon-btn" type="button" title="Ẩn hoàn toàn về khay hệ thống (gọi lại bằng Alt+Space)" aria-label="Ẩn về khay hệ thống">⎯</button>
+              <button id="btn-close-drawer" class="icon-btn" type="button" title="Cuộn lại (Esc)" aria-label="Đóng bảng điều khiển">✕</button>
             </div>
           </header>
 
@@ -107,13 +107,20 @@
             <path d="M0,3 Q80,0.6 165,3 T330,3 Q240,5.2 165,3.4 T0,3 Z" fill="rgba(28,26,23,0.42)" />
           </svg>
 
-          <nav class="drawer-tabs">
-            <button class="tab-btn active" data-tab="panel-console" type="button">Đàm Đạo</button>
-            <button class="tab-btn" data-tab="panel-settings" type="button">Linh Thạch</button>
+          <nav class="drawer-tabs" role="tablist" aria-label="Chế độ bảng điều khiển">
+            <button class="tab-btn active" data-tab="panel-console" role="tab" aria-selected="true" aria-controls="panel-console" type="button">Đàm Đạo</button>
+            <button class="tab-btn" data-tab="panel-settings" role="tab" aria-selected="false" aria-controls="panel-settings" type="button">Linh Thạch</button>
           </nav>
 
+          <div id="safety-banner" class="safety-banner hidden">
+            <span id="safety-banner-text">Linh trận đang bị phong ấn.</span>
+            <button id="btn-unseal" class="pill-btn gold-sm" type="button">Gỡ phong ấn</button>
+          </div>
+
+          <div id="notice-banner" class="notice-banner hidden" role="status" aria-live="polite" title="Nhấn để đóng"></div>
+
           <!-- Console / Voice Panel -->
-          <section id="panel-console" class="tab-panel active">
+          <section id="panel-console" class="tab-panel active" role="tabpanel" aria-label="Đàm Đạo">
             <div class="quick-controls">
               <button id="btn-awaken" class="pill-btn primary" type="button">Đánh thức</button>
               <button id="btn-mute" class="pill-btn" type="button" disabled>Micro: Mở</button>
@@ -122,13 +129,6 @@
             </div>
 
             <button id="btn-wake-toggle" class="pill-btn active-jade" type="button">Khẩu lệnh: Bật (Tiểu Cơ / Tiểu Linh)</button>
-
-            <div id="safety-banner" class="safety-banner hidden">
-              <span id="safety-banner-text">Linh trận đang bị phong ấn.</span>
-              <button id="btn-unseal" class="pill-btn gold-sm" type="button">Gỡ phong ấn</button>
-            </div>
-
-            <div id="notice-banner" class="notice-banner hidden"></div>
 
             <div id="telemetry-strip" class="telemetry-strip hidden"></div>
 
@@ -145,12 +145,15 @@
                 placeholder="Truyền âm ngắt lời ngay (hoặc nhập lệnh)..."
                 autocomplete="off"
               />
-              <button type="submit" class="send-btn" title="Gửi ngay (mode: immediate)">印</button>
+              <button type="submit" class="send-btn" title="Gửi ngay (mode: immediate)" aria-label="Gửi lệnh">印</button>
             </form>
           </section>
 
           <!-- Settings Panel (Linh Thạch) -->
-          <section id="panel-settings" class="tab-panel">
+          <section id="panel-settings" class="tab-panel" role="tabpanel" aria-label="Cài đặt Linh Thạch">
+            <details class="settings-section" open>
+              <summary>Trí tuệ AI (LLM)</summary>
+              <div class="settings-section-body">
             <div class="field-group">
               <label for="select-llm-provider">Nguồn trí tuệ AI</label>
               <select id="select-llm-provider">
@@ -164,11 +167,40 @@
             <div id="local-pc-settings-group" class="field-group hidden">
               <label for="select-local-model">Model cục bộ (Ollama)</label>
               <div class="key-status" id="local-ollama-status">Đang kiểm tra Ollama cục bộ...</div>
+              <div class="key-status" id="local-hw-recommendation">Đang phân tích cấu hình máy...</div>
+              <div class="preset-chips" id="local-model-preset-chips">
+                <button type="button" class="chip-btn" data-model="qwen2.5:3b">3B Nhẹ · 2GB</button>
+                <button type="button" class="chip-btn" data-model="qwen2.5:7b">7B Khá · 5GB</button>
+                <button type="button" class="chip-btn" data-model="qwen2.5:14b">14B Mạnh · 9GB</button>
+                <button type="button" class="chip-btn" data-model="qwen2.5:32b">32B Pro · 20GB</button>
+                <button type="button" class="chip-btn" data-model="qwen3:8b">Qwen3 8B</button>
+                <button type="button" class="chip-btn" data-model="qwen3:14b">Qwen3 14B</button>
+                <button type="button" class="chip-btn" data-model="qwen3:30b-a3b">Qwen3 30B MoE</button>
+              </div>
               <div class="input-with-btn">
                 <select id="select-local-model">
                   <option value="qwen2.5:3b" selected>qwen2.5:3b</option>
                 </select>
+                <button id="btn-pull-local-model" class="pill-btn active-jade" type="button">Tải</button>
                 <button id="btn-refresh-local-models" class="pill-btn" type="button">Quét</button>
+              </div>
+              <div class="input-with-btn">
+                <input
+                  id="input-local-custom-model"
+                  type="text"
+                  placeholder="Hoặc nhập tên model Ollama bất kỳ (VD: llama3.1:8b, gemma3:27b)..."
+                  autocomplete="off"
+                />
+                <button id="btn-use-custom-local" class="pill-btn" type="button">Tải/Dùng</button>
+              </div>
+
+              <label for="select-local-vision-model">Model Vision cục bộ (Skydive Local)</label>
+              <div class="input-with-btn">
+                <select id="select-local-vision-model">
+                  <option value="qwen2.5vl:3b" selected>qwen2.5vl:3b</option>
+                  <option value="qwen2.5vl:7b">qwen2.5vl:7b</option>
+                </select>
+                <button id="btn-pull-local-vision" class="pill-btn" type="button">Tải</button>
               </div>
 
               <label class="toggle-row">
@@ -190,7 +222,7 @@
                 id="input-gemini-model"
                 type="text"
                 value="gemini-2.5-flash"
-                placeholder="gemini-2.5-flash, gemini-2.5-pro, gemini-3.5-flash..."
+                placeholder="gemini-2.5-flash, gemini-2.5-pro..."
                 autocomplete="off"
               />
               <label for="input-api-key">Gemini API Key (Linh Thạch)</label>
@@ -204,6 +236,7 @@
                 />
                 <button id="btn-clear-key" class="pill-btn" type="button">Xóa</button>
               </div>
+              <button id="btn-test-gemini" class="pill-btn active-jade" type="button">Kiểm tra kết nối Gemini</button>
             </div>
 
             <div id="openai-settings-group" class="field-group hidden">
@@ -299,33 +332,12 @@
 
               <button id="btn-test-anthropic" class="pill-btn active-jade" type="button">Kiểm tra kết nối Claude</button>
             </div>
-
-            <div class="field-group">
-              <label for="select-skydive-mode">Chế độ Skydive (Nhìn màn hình & tự bấm đa bước)</label>
-              <select id="select-skydive-mode">
-                <option value="auto" selected>Tự động (ưu tiên Vision của nguồn AI hiện tại / Gemini 2.5)</option>
-                <option value="gemini_vision">Luôn dùng Gemini 2.5 Flash Vision (Cloud)</option>
-                <option value="local_vision">Luôn dùng Ollama Vision (chỉ nếu có GPU local)</option>
-                <option value="off">Chỉ dùng cây UIA (agent-desktop · 0 tốn token ảnh)</option>
-              </select>
-            </div>
-
-            <div class="field-group">
-              <label>Cloud Visual Grounder (0% tải máy · bấm nút icon / Canvas)</label>
-              <div class="chip-row" id="grounder-preset-chips">
-                <button type="button" class="chip-btn" data-url="https://openrouter.ai/api/v1" data-model="bytedance/ui-tars-1.5-7b">OpenRouter UI-TARS-1.5</button>
-                <button type="button" class="chip-btn" data-url="https://openrouter.ai/api/v1" data-model="qwen/qwen2.5-vl-72b-instruct">OpenRouter Qwen-VL</button>
-                <button type="button" class="chip-btn" data-url="" data-model="">Tự dùng Vision chính</button>
               </div>
-              <input id="input-grounder-url" type="text" placeholder="Base URL Grounder (VD: https://openrouter.ai/api/v1 · để trống = tự động)" />
-              <input id="input-grounder-model" type="text" placeholder="Model Grounder (VD: bytedance/ui-tars-1.5-7b)" style="margin-top:6px;" />
-              <div class="key-status" id="grounder-key-status">Mặc định: tự dùng API Vision / Gemini hiện có</div>
-              <div class="input-with-btn">
-                <input id="input-grounder-key" type="password" placeholder="API Key riêng cho Grounder (tùy chọn)..." autocomplete="off" />
-                <button id="btn-clear-grounder-key" class="pill-btn" type="button">Xóa</button>
-              </div>
-            </div>
+            </details>
 
+            <details class="settings-section" open>
+              <summary>Giọng nói &amp; Khẩu lệnh</summary>
+              <div class="settings-section-body">
             <div class="field-group">
               <label for="select-stt-model">Mô hình nghe giọng nói (STT tiếng Việt · tự thích ứng máy)</label>
               <select id="select-stt-model">
@@ -353,29 +365,6 @@
                 <input id="toggle-neural-audio-filter" type="checkbox" checked />
                 <span>Lọc tạp âm AI (Biquad + RNNoise + Silero VAD v5)</span>
               </label>
-            </div>
-
-            <div class="field-group">
-              <label>Trí nhớ, Thói quen & Trình duyệt Skydive (Extension / CDP)</label>
-              <div class="key-status" id="memory-cdp-status">Đang tải thông tin trí nhớ & trình duyệt...</div>
-              <div class="input-with-btn">
-                <button id="btn-open-extension" class="pill-btn active-jade" type="button">Cài Extension (Edge / Chrome)</button>
-                <button id="btn-launch-cdp" class="pill-btn" type="button">Chrome CDP</button>
-              </div>
-            </div>
-
-            <div class="field-group">
-              <label for="select-avatar-mode">Hình thái nhân vật ảo (AIRI Companion)</label>
-              <select id="select-avatar-mode">
-                <option value="maiden_25d" selected>Tiên Nữ Cổ Phong Thủy Mặc (2.5D tương tác)</option>
-                <option value="vrm_3d">Nhân vật 3D VRM (tự nạp file .vrm)</option>
-                <option value="orb_3d">Thiên Cơ Tinh Bàn (3D Armillary Orb)</option>
-              </select>
-              <div class="input-with-btn" style="margin-top:6px;">
-                <input id="input-vrm-file" type="file" accept=".vrm" style="display:none;" />
-                <button id="btn-load-vrm" class="pill-btn" type="button">Nạp nhân vật 3D (.vrm)</button>
-                <span id="vrm-file-status" class="key-status" style="margin:0;align-self:center;">Mặc định: Tiên Nữ</span>
-              </div>
             </div>
 
             <div class="field-group">
@@ -417,6 +406,85 @@
               <span>Vang âm Khí Linh tiên hiệp (hiệu ứng điện cổ)</span>
             </label>
 
+            <label class="toggle-row">
+              <input id="toggle-wake-word" type="checkbox" checked />
+              <span>Nghe khẩu lệnh rảnh tay offline (0đ API)</span>
+            </label>
+
+            <div class="field-group">
+              <label for="input-wake-phrases">Khẩu lệnh đánh thức (cách nhau bằng dấu phẩy)</label>
+              <input id="input-wake-phrases" type="text" value="Tiểu Cơ, Tiểu Linh" placeholder="Tiểu Cơ, Tiểu Linh" />
+            </div>
+
+            <div class="field-group">
+              <label for="input-ready-greeting">Câu chào khi sẵn sàng</label>
+              <input
+                id="input-ready-greeting"
+                type="text"
+                value="Hệ thống Thiên Cơ đã sẵn sàng, xin chủ nhân phân phó."
+                placeholder="Hệ thống Thiên Cơ đã sẵn sàng, xin chủ nhân phân phó."
+              />
+            </div>
+
+            <label class="toggle-row">
+              <input id="toggle-auto-greet" type="checkbox" checked />
+              <span>Tự cất tiếng chào sẵn sàng khi đánh thức</span>
+            </label>
+              </div>
+            </details>
+
+            <details class="settings-section">
+              <summary>Nâng cao · Skydive · Giao diện &amp; Hệ thống</summary>
+              <div class="settings-section-body">
+            <div class="field-group">
+              <label for="select-skydive-mode">Chế độ Skydive (Nhìn màn hình &amp; tự bấm đa bước)</label>
+              <select id="select-skydive-mode">
+                <option value="auto" selected>Tự động (ưu tiên Vision của nguồn AI hiện tại / Gemini 2.5)</option>
+                <option value="gemini_vision">Luôn dùng Gemini 2.5 Flash Vision (Cloud)</option>
+                <option value="local_vision">Luôn dùng Ollama Vision (chỉ nếu có GPU local)</option>
+                <option value="off">Chỉ dùng cây UIA (agent-desktop · 0 tốn token ảnh)</option>
+              </select>
+            </div>
+
+            <div class="field-group">
+              <label>Cloud Visual Grounder (0% tải máy · bấm nút icon / Canvas)</label>
+              <div class="preset-chips" id="grounder-preset-chips">
+                <button type="button" class="chip-btn" data-url="https://openrouter.ai/api/v1" data-model="bytedance/ui-tars-1.5-7b">OpenRouter UI-TARS-1.5</button>
+                <button type="button" class="chip-btn" data-url="https://openrouter.ai/api/v1" data-model="qwen/qwen2.5-vl-72b-instruct">OpenRouter Qwen-VL</button>
+                <button type="button" class="chip-btn" data-url="" data-model="">Tự dùng Vision chính</button>
+              </div>
+              <input id="input-grounder-url" type="text" placeholder="Base URL Grounder (VD: https://openrouter.ai/api/v1 · để trống = tự động)" />
+              <input id="input-grounder-model" type="text" placeholder="Model Grounder (VD: bytedance/ui-tars-1.5-7b)" style="margin-top:6px;" />
+              <div class="key-status" id="grounder-key-status">Mặc định: tự dùng API Vision / Gemini hiện có</div>
+              <div class="input-with-btn">
+                <input id="input-grounder-key" type="password" placeholder="API Key riêng cho Grounder (tùy chọn)..." autocomplete="off" />
+                <button id="btn-clear-grounder-key" class="pill-btn" type="button">Xóa</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label>Trí nhớ, Thói quen &amp; Trình duyệt Skydive (Extension / CDP)</label>
+              <div class="key-status" id="memory-cdp-status">Đang tải thông tin trí nhớ &amp; trình duyệt...</div>
+              <div class="input-with-btn">
+                <button id="btn-open-extension" class="pill-btn active-jade" type="button">Cài Extension (Edge / Chrome)</button>
+                <button id="btn-launch-cdp" class="pill-btn" type="button">Chrome CDP</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="select-avatar-mode">Hình thái nhân vật ảo (AIRI Companion)</label>
+              <select id="select-avatar-mode">
+                <option value="maiden_25d" selected>Tiên Nữ Cổ Phong Thủy Mặc (2.5D tương tác)</option>
+                <option value="vrm_3d">Nhân vật 3D VRM (tự nạp file .vrm)</option>
+                <option value="orb_3d">Thiên Cơ Tinh Bàn (3D Armillary Orb)</option>
+              </select>
+              <div class="input-with-btn" style="margin-top:6px;">
+                <input id="input-vrm-file" type="file" accept=".vrm" style="display:none;" />
+                <button id="btn-load-vrm" class="pill-btn" type="button">Nạp nhân vật 3D (.vrm)</button>
+                <span id="vrm-file-status" class="key-status" style="margin:0;align-self:center;">Mặc định: Tiên Nữ</span>
+              </div>
+            </div>
+
             <div class="field-group">
               <label for="select-thinking">Cảnh giới suy luận (thinking_level)</label>
               <select id="select-thinking">
@@ -451,35 +519,12 @@
               <span>Khởi động ẩn gọn ở khay hệ thống (gọi bằng Alt+Space)</span>
             </label>
 
-            <label class="toggle-row">
-              <input id="toggle-wake-word" type="checkbox" checked />
-              <span>Nghe khẩu lệnh rảnh tay offline (0đ API)</span>
-            </label>
-
-            <div class="field-group">
-              <label for="input-wake-phrases">Khẩu lệnh đánh thức (cách nhau bằng dấu phẩy)</label>
-              <input id="input-wake-phrases" type="text" value="Tiểu Cơ, Tiểu Linh" placeholder="Tiểu Cơ, Tiểu Linh" />
-            </div>
-
-            <div class="field-group">
-              <label for="input-ready-greeting">Câu chào khi sẵn sàng</label>
-              <input
-                id="input-ready-greeting"
-                type="text"
-                value="Hệ thống Thiên Cơ đã sẵn sàng."
-                placeholder="Hệ thống Thiên Cơ đã sẵn sàng."
-              />
-            </div>
-
-            <label class="toggle-row">
-              <input id="toggle-auto-greet" type="checkbox" checked />
-              <span>Tự cất tiếng chào sẵn sàng khi đánh thức</span>
-            </label>
-
             <div class="field-group">
               <label for="input-auto-sleep">Tự tĩnh tọa sau (giây im lặng, 0 = không tắt)</label>
               <input id="input-auto-sleep" type="number" min="0" max="600" step="10" value="90" />
             </div>
+              </div>
+            </details>
 
             <div class="settings-actions">
               <button id="btn-save-settings" class="pill-btn primary" type="button">Lưu Linh Thạch</button>

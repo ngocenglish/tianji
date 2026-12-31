@@ -56,6 +56,10 @@ export class XiaoxiaoTtsPlayer {
     }
   }
 
+  isPlaying(): boolean {
+    return this.playing || this.queue.length > 0;
+  }
+
   private ensureAudioContext(): AudioContext {
     if (!this.audioCtx || this.audioCtx.state === "closed") {
       const AudioCtx =
@@ -89,11 +93,15 @@ export class XiaoxiaoTtsPlayer {
     return buf;
   }
 
-  private async fetchWithCache(text: string, voiceOverride?: string): Promise<SpeechSynthesisResult> {
-    const cacheKey = `${voiceOverride ?? "default"}::${text}`;
+  private async fetchWithCache(
+    text: string,
+    voiceOverride?: string,
+    voiceStyleOverride?: string
+  ): Promise<SpeechSynthesisResult> {
+    const cacheKey = `${voiceOverride ?? "default"}::${voiceStyleOverride ?? "default"}::${text}`;
     const hit = this.audioCache.get(cacheKey);
     if (hit) return hit;
-    const res = await window.tianji.synthesizeSpeech(text, voiceOverride);
+    const res = await window.tianji.synthesizeSpeech(text, voiceOverride, voiceStyleOverride);
     if (text.length <= 60 && res.audioBase64) {
       if (this.audioCache.size >= 12) {
         const oldest = this.audioCache.keys().next().value;
@@ -104,17 +112,21 @@ export class XiaoxiaoTtsPlayer {
     return res;
   }
 
-  prewarm(text: string, voiceOverride?: string): void {
+  prewarm(text: string, voiceOverride?: string, voiceStyleOverride?: string): void {
     const cleaned = text.trim();
     if (!cleaned) return;
-    void this.fetchWithCache(cleaned, voiceOverride).catch(() => {});
+    void this.fetchWithCache(cleaned, voiceOverride, voiceStyleOverride).catch(() => {});
   }
 
-  async enqueue(text: string, voiceOverride?: string): Promise<void> {
+  async enqueue(
+    text: string,
+    voiceOverride?: string,
+    voiceStyleOverride?: string
+  ): Promise<void> {
     const cleaned = text.trim();
     if (!cleaned) return;
     // Prefetch synthesis immediately (0ms cache hit for repeated greetings!)
-    const synthPromise = this.fetchWithCache(cleaned, voiceOverride);
+    const synthPromise = this.fetchWithCache(cleaned, voiceOverride, voiceStyleOverride);
     this.queue.push({ text: cleaned, voiceOverride, synthPromise });
     if (!this.playing) {
       void this.drainQueue();

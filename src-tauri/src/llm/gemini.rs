@@ -1,11 +1,11 @@
 use super::prompt::{extract_emotion_tag, requires_tool_action, split_zh_and_vi};
-use super::{build_pending_confirm_result, LlmState, TextCommandFallbackResult};
+use super::{build_pending_confirm_result, LlmState, OpenAITestResult, TextCommandFallbackResult};
 use crate::config::StoredConfig;
 use crate::tools::{all_tool_definitions, execute_tool, ToolContext};
 use crate::util::{http_client, truncate_chars};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
 
 pub fn history_to_gemini_contents(history: &[Value]) -> Vec<Value> {
@@ -191,4 +191,73 @@ pub async fn run_gemini_loop(
         already_spoken: false,
         needs_confirmation: false,
     })
+}
+
+pub async fn test_gemini_connection(api_key: &str, model: &str) -> OpenAITestResult {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return OpenAITestResult {
+            ok: false,
+            message: "Chưa nhập Gemini API Key.".into(),
+            model: None,
+        };
+    }
+    let mut active_model = if model.trim().is_empty() {
+        crate::config::DEFAULT_GEMINI_MODEL.to_string()
+    } else {
+        model.trim().to_string()
+    };
+    let mut fallback_used = false;
+    let body = json!({
+        "contents": [{ "parts": [{ "text": "OK" }] }],
+        "generationConfig": { "maxOutputTokens": 4 }
+    });
+    let client = http_client();
+    let start = Instant::now();
+    loop {
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{active_model}:generateContent?key={key}"
+        );
+        match client
+            .post(&url)
+            .timeout(Duration::from_secs(12))
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let ms = start.elapsed().as_millis();
+                return OpenAITestResult {
+                    ok: true,
+                    message: format!("Kết nối Gemini thành công ({ms} ms) · Model: {active_model}"),
+                    model: Some(active_model),
+                };
+            }
+            Ok(resp)
+                if resp.status().as_u16() == 404
+                    && !fallback_used
+                    && active_model != crate::config::DEFAULT_GEMINI_MODEL =>
+            {
+                fallback_used = true;
+                active_model = crate::config::DEFAULT_GEMINI_MODEL.to_string();
+                continue;
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let err = resp.text().await.unwrap_or_default();
+                return OpenAITestResult {
+                    ok: false,
+                    message: format!("Gemini HTTP {status}: {}", truncate_chars(&err, 160)),
+                    model: Some(active_model),
+                };
+            }
+            Err(e) => {
+                return OpenAITestResult {
+                    ok: false,
+                    message: format!("Không kết nối được Gemini: {e}"),
+                    model: Some(active_model),
+                };
+            }
+        }
+    }
 }

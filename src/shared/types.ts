@@ -33,6 +33,8 @@ export interface HardwareProfile {
   hasNvidiaCuda: boolean;
   recommendedThreads: number;
   recommendedStt: string;
+  recommendedLocalModel?: string;
+  recommendedLocalVisionModel?: string;
   summary: string;
 }
 
@@ -235,6 +237,7 @@ export interface LocalSttStatus {
   modelName?: string;
   vadAvailable?: boolean;
   rnnoiseAvailable?: boolean;
+  tinyasrAvailable?: boolean;
   message: string;
 }
 
@@ -265,15 +268,22 @@ export interface TianjiBridge {
   saveConfig(update: TianjiConfigUpdate): Promise<TianjiConfig>;
   createLiveSession(): Promise<LiveSessionCredentials>;
   listVoices(): Promise<VoiceCatalogItem[]>;
-  synthesizeSpeech(text: string, voiceOverride?: string): Promise<SpeechSynthesisResult>;
+  synthesizeSpeech(
+    text: string,
+    voiceOverride?: string,
+    voiceStyleOverride?: string
+  ): Promise<SpeechSynthesisResult>;
   sendTextCommandFallback(text: string, includeScreen?: boolean): Promise<TextCommandFallbackResult>;
   translateToVietnamese(zhText: string): Promise<string>;
+  testGeminiConnection?(): Promise<OpenAITestResult>;
   testOpenAIConnection(): Promise<OpenAITestResult>;
   testAnthropicConnection?(): Promise<OpenAITestResult>;
   getHardwareProfile?(): Promise<HardwareProfile>;
   installUniversalStt?(): Promise<{ ok: boolean; message: string }>;
   onSttInstallProgress?(callback: (msg: string) => void): () => void;
   getLocalOllamaStatus(): Promise<LocalOllamaStatus>;
+  pullLocalOllamaModel?(model: string): Promise<{ ok: boolean; message: string }>;
+  onOllamaPullProgress?(callback: (msg: string) => void): () => void;
   testLocalOllamaConnection(): Promise<OpenAITestResult>;
   getLocalSttStatus(): Promise<LocalSttStatus>;
   listAudioInputs?(): Promise<AudioInputDevice[]>;

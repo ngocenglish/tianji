@@ -246,6 +246,16 @@ pub fn emit_speech_sentences(
     if *stopped_at_sep {
         return;
     }
+    if spoken_acc.contains("<think>") {
+        if let Some(end_idx) = spoken_acc.rfind("</think>") {
+            let after_think = end_idx + "</think>".len();
+            if *emitted_len < after_think {
+                *emitted_len = after_think;
+            }
+        } else {
+            return;
+        }
+    }
     let trimmed_start = spoken_acc.trim_start();
     if trimmed_start.starts_with('[') && !trimmed_start.contains(']') {
         return;
@@ -289,5 +299,32 @@ pub fn emit_speech_sentences(
             *emitted_any = true;
             let _ = app.emit("agent:speech-chunk", chunk);
         }
+    }
+}
+
+pub fn flush_remaining_speech(
+    app: &AppHandle,
+    spoken_acc: &str,
+    emitted_len: &mut usize,
+    stopped_at_sep: &mut bool,
+    emitted_any: &mut bool,
+    voice_style: &str,
+) {
+    if *stopped_at_sep || spoken_acc.len() <= *emitted_len {
+        return;
+    }
+    let tail_raw = &spoken_acc[*emitted_len..];
+    let tail = match tail_raw.find('|') {
+        Some(idx) => {
+            *stopped_at_sep = true;
+            &tail_raw[..idx]
+        }
+        None => tail_raw,
+    };
+    let clean = crate::tts::clean_text_for_speech(tail, voice_style);
+    if !clean.is_empty() && (voice_style != "guofeng_zh" || has_cjk(&clean)) {
+        *emitted_any = true;
+        *emitted_len = spoken_acc.len();
+        let _ = app.emit("agent:speech-chunk", clean);
     }
 }

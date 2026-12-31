@@ -733,6 +733,9 @@ pub fn load_config() -> StoredConfig {
     cfg.anthropic_api_key = decrypt_secret(&cfg.anthropic_api_key);
     cfg.grounder_api_key = decrypt_secret(&cfg.grounder_api_key);
     cfg.voice = sanitize_female_voice(&cfg.voice);
+    if cfg.gemini_model.trim().eq_ignore_ascii_case("gemini-3.5-flash") {
+        cfg.gemini_model = DEFAULT_GEMINI_MODEL.to_string();
+    }
     if cfg.wake_phrases.is_empty() {
         cfg.wake_phrases = default_wake_phrases();
     }

@@ -110,16 +110,40 @@ pub fn resolve_edge_voice(voice_pref: &str) -> &'static str {
     }
 }
 
+pub fn resolve_speech_payload(
+    raw_text: &str,
+    voice_pref: &str,
+    voice_style: &str,
+) -> Option<(String, &'static str, &'static str)> {
+    let cleaned = clean_text_for_speech(raw_text, voice_style);
+    if !cleaned.is_empty() {
+        let used_voice = resolve_edge_voice(voice_pref);
+        let ssml_lang = if used_voice.starts_with("vi-") {
+            "vi-VN"
+        } else {
+            "zh-CN"
+        };
+        return Some((cleaned, used_voice, ssml_lang));
+    }
+    if voice_style == "guofeng_zh" {
+        let fallback = clean_text_for_speech(raw_text, "guofeng_vi");
+        if !fallback.is_empty() {
+            return Some((fallback, "vi-VN-HoaiMyNeural", "vi-VN"));
+        }
+    }
+    None
+}
+
 pub async fn synthesize_edge_speech(
     raw_text: &str,
     voice_pref: &str,
     voice_style: &str,
 ) -> Result<SpeechSynthesisResult, String> {
-    let cleaned = clean_text_for_speech(raw_text, voice_style);
-    if cleaned.is_empty() {
+    let Some((cleaned, used_voice, ssml_lang)) =
+        resolve_speech_payload(raw_text, voice_pref, voice_style)
+    else {
         return Err("Empty text for speech synthesis".into());
-    }
-    let used_voice = resolve_edge_voice(voice_pref);
+    };
 
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -176,7 +200,7 @@ pub async fn synthesize_edge_speech(
     let req_id = Uuid::new_v4().simple().to_string();
     let escaped = escape_xml(&cleaned);
     let ssml = format!(
-        "X-RequestId:{req_id}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:{ts}\r\nPath:ssml\r\n\r\n<speak version=\"1.0\" xmlns=\"http://www.w3.org/2001/10/synthesis\" xmlns:mstts=\"https://www.w3.org/2001/mstts\" xml:lang=\"zh-CN\"><voice name=\"{used_voice}\"><prosody pitch=\"+0Hz\" rate=\"-4%\" volume=\"+0%\">{escaped}</prosody></voice></speak>"
+        "X-RequestId:{req_id}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:{ts}\r\nPath:ssml\r\n\r\n<speak version=\"1.0\" xmlns=\"http://www.w3.org/2001/10/synthesis\" xmlns:mstts=\"https://www.w3.org/2001/mstts\" xml:lang=\"{ssml_lang}\"><voice name=\"{used_voice}\"><prosody pitch=\"+0Hz\" rate=\"-4%\" volume=\"+0%\">{escaped}</prosody></voice></speak>"
     );
     write
         .send(Message::Text(ssml.into()))
@@ -253,6 +277,18 @@ mod tests {
             "谨遵主命。"
         );
         assert_eq!(clean_text_for_speech("Chỉ có tiếng Việt thôi", "guofeng_zh"), "");
+        assert_eq!(
+            resolve_speech_payload(
+                "Đã mở Chrome cho chủ nhân.",
+                "zh-CN-XiaoxiaoNeural",
+                "guofeng_zh"
+            ),
+            Some((
+                "Đã mở Chrome cho chủ nhân.".to_string(),
+                "vi-VN-HoaiMyNeural",
+                "vi-VN"
+            ))
+        );
         assert_eq!(escape_xml("<a>&\"b\""), "&lt;a&gt;&amp;&quot;b&quot;");
         assert_eq!(resolve_edge_voice("zh-CN-YunxiNeural"), "zh-CN-XiaoxiaoNeural");
     }

@@ -14,6 +14,7 @@ export interface OrbInteractionDeps {
 export interface OrbInteractionController {
   updateIgnoreMouse: () => void;
   resetHoverZones: () => void;
+  syncScrollStagePlacement: () => void;
 }
 
 export function setupOrbInteraction(deps: OrbInteractionDeps): OrbInteractionController {
@@ -36,6 +37,34 @@ export function setupOrbInteraction(deps: OrbInteractionDeps): OrbInteractionCon
     const shouldCapture = hoveredZones > 0 || isDraggingOrb || modalOpen;
     window.tianji.setIgnoreMouseEvents(!shouldCapture);
   };
+
+  const syncScrollStagePlacement = (): void => {
+    const isTallAvatar =
+      orbContainer.classList.contains("mode-maiden") ||
+      orbContainer.classList.contains("mode-vrm");
+    const rect = orbContainer.getBoundingClientRect();
+    const centerX = rect.left + rect.width / 2;
+    const onRightHalf = centerX >= window.innerWidth * 0.5;
+
+    scrollStage.classList.toggle("beside-avatar", isTallAvatar && onRightHalf);
+    scrollStage.classList.toggle("docked-right", isTallAvatar && !onRightHalf);
+  };
+
+  const clampOrbToViewport = (): void => {
+    if (!orbContainer.style.left || orbContainer.style.left === "auto") return;
+    const maxLeft = Math.max(12, window.innerWidth - orbContainer.offsetWidth - 12);
+    const maxTop = Math.max(12, window.innerHeight - orbContainer.offsetHeight - 24);
+    const currLeft = parseFloat(orbContainer.style.left) || 12;
+    const currTop = parseFloat(orbContainer.style.top) || 12;
+    orbContainer.style.left = `${Math.max(12, Math.min(maxLeft, currLeft))}px`;
+    orbContainer.style.top = `${Math.max(12, Math.min(maxTop, currTop))}px`;
+  };
+
+  window.addEventListener("resize", () => {
+    clampOrbToViewport();
+    syncScrollStagePlacement();
+  });
+  syncScrollStagePlacement();
 
   document.querySelectorAll(".interactive-zone").forEach((zone) => {
     zone.addEventListener("mouseenter", () => {
@@ -89,16 +118,20 @@ export function setupOrbInteraction(deps: OrbInteractionDeps): OrbInteractionCon
     const dx = e.clientX - dragStartX;
     const dy = e.clientY - dragStartY;
     if (Math.hypot(dx, dy) > 5) dragMoved = true;
-    const nextLeft = Math.max(12, Math.min(window.innerWidth - 158, orbStartLeft + dx));
-    const nextTop = Math.max(12, Math.min(window.innerHeight - 168, orbStartTop + dy));
+    const maxLeft = Math.max(12, window.innerWidth - orbContainer.offsetWidth - 12);
+    const maxTop = Math.max(12, window.innerHeight - orbContainer.offsetHeight - 24);
+    const nextLeft = Math.max(12, Math.min(maxLeft, orbStartLeft + dx));
+    const nextTop = Math.max(12, Math.min(maxTop, orbStartTop + dy));
     orbContainer.style.left = `${nextLeft}px`;
     orbContainer.style.top = `${nextTop}px`;
     orbContainer.style.right = "auto";
     orbContainer.style.bottom = "auto";
+    syncScrollStagePlacement();
   });
 
   orbContainer.addEventListener("pointerleave", () => {
     astrolabe.setPointerTilt(0, 0);
+    avatarStage?.setPointerTilt(0, 0);
   });
 
   orbContainer.addEventListener("pointerup", (e) => {
@@ -125,16 +158,25 @@ export function setupOrbInteraction(deps: OrbInteractionDeps): OrbInteractionCon
     scrollInputFocused = false;
   });
   scrollStage.addEventListener("pointermove", (e) => {
-    if (scrollInputFocused) return;
     const rect = scrollDrawer.getBoundingClientRect();
     const px = (e.clientX - rect.left) / Math.max(1, rect.width);
     const py = (e.clientY - rect.top) / Math.max(1, rect.height);
-    const rx = (0.5 - py) * 4.4;
-    const ry = (px - 0.5) * 4.4;
-    scrollDrawer.style.setProperty("--tilt-x", `${rx.toFixed(2)}deg`);
-    scrollDrawer.style.setProperty("--tilt-y", `${ry.toFixed(2)}deg`);
     scrollDrawer.style.setProperty("--sheen-x", `${Math.round(px * 100)}%`);
     scrollDrawer.style.setProperty("--sheen-y", `${Math.round(py * 100)}%`);
+
+    const settingsActive = document.getElementById("panel-settings")?.classList.contains("active");
+    const overControl = Boolean(
+      (e.target as HTMLElement)?.closest("input, select, textarea, button, summary")
+    );
+    if (scrollInputFocused || settingsActive || overControl) {
+      scrollDrawer.style.setProperty("--tilt-x", "0deg");
+      scrollDrawer.style.setProperty("--tilt-y", "0deg");
+      return;
+    }
+    const rx = (0.5 - py) * 2.2;
+    const ry = (px - 0.5) * 2.2;
+    scrollDrawer.style.setProperty("--tilt-x", `${rx.toFixed(2)}deg`);
+    scrollDrawer.style.setProperty("--tilt-y", `${ry.toFixed(2)}deg`);
   });
   scrollStage.addEventListener("pointerleave", () => {
     scrollDrawer.style.setProperty("--tilt-x", "0deg");
@@ -164,6 +206,7 @@ export function setupOrbInteraction(deps: OrbInteractionDeps): OrbInteractionCon
     resetHoverZones: () => {
       hoveredZones = 0;
       updateIgnoreMouse();
-    }
+    },
+    syncScrollStagePlacement
   };
 }

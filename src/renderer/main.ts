@@ -131,6 +131,7 @@ let openaiMuted = false;
 let openaiVisionOn = false;
 let openaiBusy = false;
 let pendingSingleTurnEnd = false;
+let speechSynthPlaying = false;
 let streamedChunkCount = 0;
 let currentState: AssistantState = "dormant";
 let wakeStatus: WakeListenerStatus = "off";
@@ -141,6 +142,7 @@ let hasGreetedOnce = false;
 let awaitingVoiceConfirm = false;
 let isKilledState = false;
 let activeConfirmId: string | null = null;
+let lastKnownProvider: LlmProvider = currentConfig.llmProvider;
 
 const overlayCanvas = new OverlayCanvas(overlayCanvasEl);
 const astrolabe = new Armillary3DOrb(astrolabeCanvasEl);
@@ -172,6 +174,32 @@ function applyAvatarMode(mode: AvatarMode): void {
   orbContainer.classList.toggle("mode-vrm", mode === "vrm_3d");
   astrolabeCanvasEl.classList.toggle("hidden", mode !== "orb_3d");
   avatarStage?.setMode(mode);
+  orbInteraction.syncScrollStagePlacement();
+}
+
+function isTtsSpeaking(): boolean {
+  return ttsPlayer.isPlaying() || speechSynthPlaying;
+}
+
+function handleTtsSpeakingChange(speaking: boolean): void {
+  // Hard echo guard: mute native WASAPI mic while assistant speaks + 250ms tail
+  wakeListener.setTtsSpeaking(speaking);
+  if (speaking) {
+    if (!isKilledState) setAssistantState("speaking");
+  } else if (pendingSingleTurnEnd && !isKilledState) {
+    pendingSingleTurnEnd = false;
+    endOpenAIVoiceSession();
+  } else if (openaiVoiceActive && !isKilledState) {
+    setAssistantState("listening");
+    if (!openaiMuted && !openaiBusy) {
+      wakeListener.setMode("command");
+      void wakeListener.resume(currentConfig.wakePhrases);
+    }
+  } else if (currentState === "speaking" && !liveClient.isConnected()) {
+    setAssistantState(isKilledState ? "killed" : "dormant");
+  } else if (currentState === "speaking" && liveClient.isConnected()) {
+    setAssistantState("listening");
+  }
 }
 
 const ttsPlayer = new XiaoxiaoTtsPlayer({
@@ -183,27 +211,10 @@ const ttsPlayer = new XiaoxiaoTtsPlayer({
     avatarStage?.setLipSync(frame);
   },
   onSpeakingChange: (speaking) => {
-    // Hard echo guard: mute native WASAPI mic while Xiaoxiao speaks + 500ms tail
-    wakeListener.setTtsSpeaking(speaking);
-    if (speaking) {
-      if (!isKilledState) setAssistantState("speaking");
-    } else if (pendingSingleTurnEnd && !isKilledState) {
-      pendingSingleTurnEnd = false;
-      endOpenAIVoiceSession();
-    } else if (openaiVoiceActive && !isKilledState) {
-      setAssistantState("listening");
-      if (!openaiMuted && !openaiBusy) {
-        wakeListener.setMode("command");
-        void wakeListener.resume(currentConfig.wakePhrases);
-      }
-    } else if (currentState === "speaking" && !liveClient.isConnected()) {
-      setAssistantState(isKilledState ? "killed" : "dormant");
-    } else if (currentState === "speaking" && liveClient.isConnected()) {
-      setAssistantState("listening");
-    }
+    handleTtsSpeakingChange(speaking);
   },
   onError: (msg) => {
-    showNotice(`Giọng Xiaoxiao: ${msg}`);
+    showNotice(`Giọng Xiaoxiao: ${msg}`, "error");
   }
 });
 
@@ -242,15 +253,34 @@ function toggleDrawer(): void {
   }
 }
 
-function showNotice(text: string): void {
+let noticeTimer: number | null = null;
+
+function showNotice(text: string, tone: "info" | "success" | "error" = "info"): void {
+  if (noticeTimer !== null) {
+    window.clearTimeout(noticeTimer);
+    noticeTimer = null;
+  }
   noticeBanner.textContent = text;
-  noticeBanner.classList.remove("hidden");
-  window.setTimeout(() => {
+  noticeBanner.classList.remove("hidden", "error", "success");
+  if (tone === "error") noticeBanner.classList.add("error");
+  else if (tone === "success") noticeBanner.classList.add("success");
+
+  const ttl = tone === "error" ? 7000 : 5000;
+  noticeTimer = window.setTimeout(() => {
+    noticeTimer = null;
     if (noticeBanner.textContent === text) {
       noticeBanner.classList.add("hidden");
     }
-  }, 5000);
+  }, ttl);
 }
+
+noticeBanner.addEventListener("click", () => {
+  if (noticeTimer !== null) {
+    window.clearTimeout(noticeTimer);
+    noticeTimer = null;
+  }
+  noticeBanner.classList.add("hidden");
+});
 
 function updateDormantPillLabel(): void {
   if (currentState !== "dormant") return;
@@ -306,7 +336,13 @@ function speakAssistantText(text: string): void {
     return;
   }
   try {
-    if (!("speechSynthesis" in window)) return;
+    if (!("speechSynthesis" in window)) {
+      queueMicrotask(() => {
+        speechSynthPlaying = false;
+        handleTtsSpeakingChange(false);
+      });
+      return;
+    }
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(spokenText);
     const voices = window.speechSynthesis.getVoices();
@@ -332,9 +368,22 @@ function speakAssistantText(text: string): void {
     }
     utter.rate = 0.95;
     utter.pitch = 1.08;
+    utter.onstart = () => {
+      speechSynthPlaying = true;
+      handleTtsSpeakingChange(true);
+    };
+    const onDone = () => {
+      speechSynthPlaying = false;
+      handleTtsSpeakingChange(false);
+    };
+    utter.onend = onDone;
+    utter.onerror = onDone;
+    speechSynthPlaying = true;
+    handleTtsSpeakingChange(true);
     window.speechSynthesis.speak(utter);
   } catch {
-    // Best-effort offline feedback
+    speechSynthPlaying = false;
+    queueMicrotask(() => handleTtsSpeakingChange(false));
   }
 }
 
@@ -383,7 +432,9 @@ function endOpenAIVoiceSession(): void {
   openaiMuted = false;
   openaiVisionOn = false;
   openaiBusy = false;
+  pendingSingleTurnEnd = false;
   awaitingVoiceConfirm = false;
+  speechSynthPlaying = false;
   overlayCanvas.setVisionActive(false);
   btnVision.classList.remove("active-jade");
   btnVision.textContent = "Thiên Nhãn";
@@ -442,6 +493,10 @@ async function runProviderTextTurn(value: string): Promise<void> {
   openaiBusy = true;
   awaitingVoiceConfirm = false;
   streamedChunkCount = 0;
+  textInputForm.setAttribute("aria-busy", "true");
+  textCommandInput.disabled = true;
+  const submitBtn = textInputForm.querySelector<HTMLButtonElement>(".send-btn");
+  if (submitBtn) submitBtn.disabled = true;
   if (openaiVoiceActive) wakeListener.pause();
   setAssistantState("acting");
   sessionSubtitle.textContent = `Đã nghe: ${value.slice(0, 42)}`;
@@ -472,15 +527,16 @@ async function runProviderTextTurn(value: string): Promise<void> {
       res.toolsExecuted
     );
     resetAutoSleepTimer();
-    if (!res.alreadySpoken && streamedChunkCount === 0) {
+    const replyText = res.reply.trim();
+    if (!res.alreadySpoken && replyText.length > 0) {
       resAlreadyQuiet = false;
-      speakAssistantText(res.reply);
+      speakAssistantText(replyText);
     } else if (res.alreadySpoken || streamedChunkCount > 0) {
-      resAlreadyQuiet = false;
+      resAlreadyQuiet = !isTtsSpeaking();
     }
     void refreshMemoryCdpOverview();
   } catch (err) {
-    showNotice(err instanceof Error ? err.message : "Không xử lý được lệnh.");
+    showNotice(err instanceof Error ? err.message : "Không xử lý được lệnh.", "error");
     if (openaiVoiceActive) {
       setAssistantState("listening");
     } else {
@@ -488,11 +544,14 @@ async function runProviderTextTurn(value: string): Promise<void> {
     }
   } finally {
     openaiBusy = false;
+    textInputForm.removeAttribute("aria-busy");
+    textCommandInput.disabled = false;
+    if (submitBtn) submitBtn.disabled = false;
     // Keep voice listening open when awaiting hands-free Yes/No confirmation!
     if (openaiVoiceActive) {
       if (awaitingVoiceConfirm) {
         pendingSingleTurnEnd = false;
-        if (currentState !== "speaking" && resAlreadyQuiet && !openaiMuted) {
+        if (!isTtsSpeaking() && resAlreadyQuiet && !openaiMuted) {
           setAssistantState("listening");
           wakeListener.setMode("command");
           void wakeListener.resume(currentConfig.wakePhrases);
@@ -501,9 +560,10 @@ async function runProviderTextTurn(value: string): Promise<void> {
         if (playedMusic) {
           showNotice("Đang phát nhạc — gọi \"Tiểu Cơ\" / \"Tiểu Linh\" hoặc nhấn Alt+Space để ra lệnh tiếp.");
         }
-        if (currentState === "speaking" || !resAlreadyQuiet) {
+        if (isTtsSpeaking()) {
           pendingSingleTurnEnd = true;
         } else {
+          pendingSingleTurnEnd = false;
           endOpenAIVoiceSession();
         }
       }
@@ -548,6 +608,8 @@ function setAssistantState(state: AssistantState): void {
         ? `LLM (${getActiveModelName()}) · Đang nghe`
         : currentConfig.llmProvider === "anthropic"
         ? `Claude (${getActiveModelName()}) · Đang nghe`
+        : openaiVoiceActive
+        ? `Gemini (${getActiveModelName()}) · Đang nghe`
         : "Đang lắng nghe chủ nhân · Alt+Space";
     resetAutoSleepTimer();
   } else if (state === "speaking") {
@@ -578,7 +640,7 @@ const liveClient = new TianjiLiveClient(remoteAudioEl, {
   onTranscript: (entry) => appendOrUpdateTranscript(entry),
   onAmplitude: (level) => astrolabe.setAmplitude(level),
   onError: (msg) => {
-    showNotice(msg);
+    showNotice(msg, "error");
     appendOrUpdateTranscript({
       id: `err-${Date.now()}`,
       source: "system",
@@ -613,7 +675,7 @@ const wakeListener = new WakeWordListener({
     wakeProgress = typeof progress === "number" ? progress : 0;
     updateDormantPillLabel();
     if (status === "error" && detail) {
-      showNotice(detail);
+      showNotice(detail, "error");
     }
   },
   onAmplitude: (level) => {
@@ -672,6 +734,8 @@ const wakeListener = new WakeWordListener({
       openaiVoiceActive = true;
       openaiMuted = false;
       openaiBusy = false;
+      pendingSingleTurnEnd = false;
+      awaitingVoiceConfirm = false;
       lastMediaControlled = false;
       void window.tianji.resetSafety();
       void runProviderTextTurn(remainder.trim());
@@ -741,6 +805,54 @@ const settingsController = createSettingsController({
 
 function applyConfigToUi(cfg: TianjiConfig): void {
   settingsController.applyConfigToUi(cfg);
+  lastKnownProvider = cfg.llmProvider;
+}
+
+async function startVoiceCommandSession(
+  greetingOverride?: WakeGreetingPayload,
+  noticeText?: string
+): Promise<void> {
+  pendingSingleTurnEnd = false;
+  awaitingVoiceConfirm = false;
+  openaiBusy = false;
+  await window.tianji.resetChatHistory();
+  // Siri / Google Auto Media Ducking: pause speaker music while listening to prevent mic bleed!
+  lastMediaControlled = false;
+  void window.tianji.duckMedia?.();
+  openaiVoiceActive = true;
+  openaiMuted = false;
+  setAssistantState("listening");
+  const modeLabel =
+    currentConfig.llmProvider === "local_pc"
+      ? `PC Cục bộ (${getActiveModelName()})`
+      : currentConfig.llmProvider === "gemini"
+      ? `Gemini (${getActiveModelName()})`
+      : currentConfig.llmProvider === "anthropic"
+      ? `Claude (${getActiveModelName()})`
+      : `LLM (${getActiveModelName()})`;
+  appendOrUpdateTranscript({
+    id: `sys-oai-${Date.now()}`,
+    source: "system",
+    text: noticeText ?? `Đã kết nối chế độ ${modeLabel} + nghe tiếng Việt offline.`,
+    final: true
+  });
+  if (currentConfig.autoGreetOnAwaken) {
+    const payload = greetingOverride ?? consumeWakeGreeting().payload;
+    appendOrUpdateTranscript(
+      {
+        id: `wake-model-${Date.now()}`,
+        source: "model",
+        text: payload.display,
+        final: true
+      },
+      payload.viSubtitle
+    );
+    speakWakeGreeting(payload);
+  } else {
+    wakeListener.setMode("command");
+    void wakeListener.resume(currentConfig.wakePhrases);
+  }
+  resetAutoSleepTimer();
 }
 
 async function awakenWithGreeting(heardPhrase?: string): Promise<void> {
@@ -751,47 +863,16 @@ async function awakenWithGreeting(heardPhrase?: string): Promise<void> {
   }
   wakeListener.pause();
   isKilledState = false;
+  pendingSingleTurnEnd = false;
+  awaitingVoiceConfirm = false;
   safetyBanner.classList.add("hidden");
   await window.tianji.resetSafety();
 
-  if (isLocalOrOpenAiProvider(currentConfig.llmProvider)) {
-    await window.tianji.resetChatHistory();
-    // Siri / Google Auto Media Ducking: pause speaker music while listening to prevent mic bleed!
-    lastMediaControlled = false;
-    void window.tianji.duckMedia?.();
-    openaiVoiceActive = true;
-    openaiMuted = false;
-    openaiBusy = false;
-    setAssistantState("listening");
-    const modeLabel =
-      currentConfig.llmProvider === "local_pc"
-        ? `PC Cục bộ (${getActiveModelName()})`
-        : currentConfig.llmProvider === "anthropic"
-        ? `Claude (${getActiveModelName()})`
-        : `LLM (${getActiveModelName()})`;
-    appendOrUpdateTranscript({
-      id: `sys-oai-${Date.now()}`,
-      source: "system",
-      text: `Đã kết nối chế độ ${modeLabel} + nghe tiếng Việt offline.`,
-      final: true
-    });
-    if (currentConfig.autoGreetOnAwaken) {
-      const { payload } = consumeWakeGreeting();
-      appendOrUpdateTranscript(
-        {
-          id: `wake-model-${Date.now()}`,
-          source: "model",
-          text: payload.display,
-          final: true
-        },
-        payload.viSubtitle
-      );
-      speakWakeGreeting(payload);
-    } else {
-      wakeListener.setMode("command");
-      void wakeListener.resume(currentConfig.wakePhrases);
-    }
-    resetAutoSleepTimer();
+  if (
+    isLocalOrOpenAiProvider(currentConfig.llmProvider) ||
+    (currentConfig.llmProvider === "gemini" && isEdgeVoiceId(currentConfig.voice))
+  ) {
+    await startVoiceCommandSession();
     return;
   }
 
@@ -813,10 +894,10 @@ async function awakenWithGreeting(heardPhrase?: string): Promise<void> {
     }
     resetAutoSleepTimer();
   } catch {
-    if (currentConfig.autoGreetOnAwaken) {
-      speakWakeGreeting(payload);
-    }
-    scheduleWakeResume(1500);
+    await startVoiceCommandSession(
+      payload,
+      `Gemini Live chưa khả dụng — đã tự chuyển sang Gemini (${getActiveModelName()}) + nghe tiếng Việt offline.`
+    );
   }
 }
 
@@ -848,7 +929,9 @@ async function toggleAwaken(): Promise<void> {
 function switchTab(targetId: string): void {
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     const el = btn as HTMLButtonElement;
-    el.classList.toggle("active", el.dataset.tab === targetId);
+    const isActive = el.dataset.tab === targetId;
+    el.classList.toggle("active", isActive);
+    el.setAttribute("aria-selected", String(isActive));
   });
   document.querySelectorAll(".tab-panel").forEach((panel) => {
     panel.classList.toggle("active", panel.id === targetId);
@@ -965,7 +1048,7 @@ textInputForm.addEventListener("submit", async (e) => {
     try {
       await liveClient.sendTextImmediate(value);
     } catch (err) {
-      showNotice(err instanceof Error ? err.message : "Không gửi được lệnh.");
+      showNotice(err instanceof Error ? err.message : "Không gửi được lệnh.", "error");
     }
     return;
   }
@@ -986,6 +1069,19 @@ function resolveConfirm(approved: boolean): void {
 btnConfirmApprove.addEventListener("click", () => resolveConfirm(true));
 btnConfirmDeny.addEventListener("click", () => resolveConfirm(false));
 
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (!confirmModal.classList.contains("hidden")) {
+    e.preventDefault();
+    resolveConfirm(false);
+    return;
+  }
+  const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
+  if (!scrollStage.classList.contains("hidden") && activeTag !== "SELECT") {
+    hideDrawer();
+  }
+});
+
 // Main process IPC subscriptions
 window.tianji.onHighlight((payload) => {
   overlayCanvas.addHighlight(payload);
@@ -1001,6 +1097,7 @@ window.tianji.onConfirmRequest((req: ConfirmationRequest) => {
   confirmModal.classList.remove("hidden");
   sfx.playConfirmBell();
   updateIgnoreMouse();
+  btnConfirmApprove.focus();
 });
 
 window.tianji.onToggleListen(() => {
@@ -1038,16 +1135,24 @@ window.tianji.onBackgroundBoot((isBg) => {
 });
 
 window.tianji.onConfigUpdated((cfg) => {
+  const prevProvider = lastKnownProvider;
   applyConfigToUi(cfg);
-  showNotice(
-    cfg.llmProvider === "local_pc"
-      ? `Đã chuyển sang PC Cục bộ (${cfg.localModel})`
-      : cfg.llmProvider === "openai_compatible"
-      ? `Đã chuyển sang OpenAI-Compatible (${cfg.openaiModel})`
-      : cfg.llmProvider === "anthropic"
-      ? `Đã chuyển sang Anthropic Claude (${cfg.anthropicModel || "claude-sonnet-4-5"})`
-      : `Đã chuyển sang Gemini API (${cfg.geminiModel || "gemini-2.5-flash"})`
-  );
+  if (liveClient.isConnected() && cfg.llmProvider !== "gemini") {
+    void liveClient.disconnect();
+  } else if (openaiVoiceActive && currentState === "listening") {
+    setAssistantState("listening");
+  }
+  if (cfg.llmProvider !== prevProvider) {
+    showNotice(
+      cfg.llmProvider === "local_pc"
+        ? `Đã chuyển sang PC Cục bộ (${cfg.localModel})`
+        : cfg.llmProvider === "openai_compatible"
+        ? `Đã chuyển sang OpenAI-Compatible (${cfg.openaiModel})`
+        : cfg.llmProvider === "anthropic"
+        ? `Đã chuyển sang Anthropic Claude (${cfg.anthropicModel || "claude-sonnet-4-5"})`
+        : `Đã chuyển sang Gemini API (${cfg.geminiModel || "gemini-2.5-flash"})`
+    );
+  }
 });
 
 window.tianji.onAgentProgress((status) => {

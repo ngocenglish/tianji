@@ -45,10 +45,11 @@ const bridge: TianjiBridge = {
   saveConfig: (update: TianjiConfigUpdate) => invoke<TianjiConfig>("save_config_cmd", { update }),
   createLiveSession: () => invoke("create_live_session_cmd"),
   listVoices: () => invoke<VoiceCatalogItem[]>("list_voices"),
-  synthesizeSpeech: (text: string, voiceOverride?: string) =>
+  synthesizeSpeech: (text: string, voiceOverride?: string, voiceStyleOverride?: string) =>
     invoke<SpeechSynthesisResult>("synthesize_speech_cmd", {
       text,
-      voiceOverride: voiceOverride ?? null
+      voiceOverride: voiceOverride ?? null,
+      voiceStyleOverride: voiceStyleOverride ?? null
     }),
   sendTextCommandFallback: (text: string, includeScreen?: boolean) =>
     invoke<TextCommandFallbackResult>("send_text_turn_cmd", {
@@ -57,6 +58,7 @@ const bridge: TianjiBridge = {
     }),
   translateToVietnamese: (zhText: string) =>
     invoke<string>("translate_to_vietnamese_cmd", { zhText }),
+  testGeminiConnection: () => invoke<OpenAITestResult>("test_gemini_connection_cmd"),
   testOpenAIConnection: () => invoke<OpenAITestResult>("test_openai_connection_cmd"),
   testAnthropicConnection: () => invoke<OpenAITestResult>("test_anthropic_connection_cmd"),
   getHardwareProfile: () => invoke<HardwareProfile>("get_hardware_profile_cmd"),
@@ -64,6 +66,10 @@ const bridge: TianjiBridge = {
   onSttInstallProgress: (callback: (msg: string) => void) =>
     subscribe<string>("stt:install-progress", callback),
   getLocalOllamaStatus: () => invoke<LocalOllamaStatus>("get_local_ollama_status_cmd"),
+  pullLocalOllamaModel: (model: string) =>
+    invoke<{ ok: boolean; message: string }>("pull_local_ollama_model_cmd", { model }),
+  onOllamaPullProgress: (callback: (msg: string) => void) =>
+    subscribe<string>("ollama:pull-progress", callback),
   testLocalOllamaConnection: () => invoke<OpenAITestResult>("test_local_ollama_connection_cmd"),
   getLocalSttStatus: () => invoke<LocalSttStatus>("get_local_stt_status_cmd"),
   listAudioInputs: () => invoke<AudioInputDevice[]>("list_audio_inputs_cmd"),

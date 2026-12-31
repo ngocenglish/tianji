@@ -1,6 +1,6 @@
 use super::prompt::{
-    emit_speech_sentences, extract_emotion_tag, is_reasoning_model, parse_prompt_tool_calls,
-    requires_tool_action, split_zh_and_vi, strip_thinking_tags,
+    emit_speech_sentences, extract_emotion_tag, flush_remaining_speech, is_reasoning_model,
+    parse_prompt_tool_calls, requires_tool_action, split_zh_and_vi, strip_thinking_tags,
 };
 use super::{build_pending_confirm_result, LlmState, OpenAITestResult, TextCommandFallbackResult};
 use crate::config::StoredConfig;
@@ -60,6 +60,7 @@ pub async fn run_openai_loop(
 ) -> Result<TextCommandFallbackResult, String> {
     let norm_base = normalize_openai_base_url(base_url);
     let endpoint = format!("{norm_base}/chat/completions");
+    let is_local = norm_base.contains("127.0.0.1") || norm_base.contains("localhost");
     let is_openrouter = norm_base.to_lowercase().contains("openrouter.ai");
     let client = http_client();
 
@@ -135,7 +136,7 @@ pub async fn run_openai_loop(
             let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
             let mut req = client
                 .post(&endpoint)
-                .timeout(Duration::from_secs(60))
+                .timeout(Duration::from_secs(if is_local { 120 } else { 60 }))
                 .json(&body);
             if !api_key.is_empty() {
                 req = req.bearer_auth(api_key);
@@ -232,9 +233,6 @@ pub async fn run_openai_loop(
         if !compat_ok {
             return Err("Không thương lượng được định dạng tương thích với model LLM này.".into());
         }
-        if stream_spoke {
-            already_spoken = true;
-        }
 
         if tool_calls.is_empty() && (!use_native_tools || assistant_text.contains("<tool_call>")) {
             let clean_no_think = strip_thinking_tags(&assistant_text);
@@ -274,6 +272,7 @@ pub async fn run_openai_loop(
         }
 
         if tool_calls.is_empty() {
+            already_spoken = stream_spoke;
             final_raw_text = assistant_text;
             break;
         }
@@ -423,6 +422,17 @@ async fn read_openai_sse_stream(
         }
     }
 
+    if allow_emit && tc_map.is_empty() && !text.contains("<tool_call") {
+        flush_remaining_speech(
+            app,
+            &text,
+            &mut emitted_len,
+            &mut stopped_at_sep,
+            &mut emitted_any,
+            voice_style,
+        );
+    }
+
     let mut keys: Vec<usize> = tc_map.keys().copied().collect();
     keys.sort();
     let tool_calls = keys
@@ -442,6 +452,7 @@ async fn read_openai_sse_stream(
 pub async fn test_openai_connection(base_url: &str, api_key: &str, model: &str) -> OpenAITestResult {
     let norm_base = normalize_openai_base_url(base_url);
     let endpoint = format!("{norm_base}/chat/completions");
+    let is_local = norm_base.contains("127.0.0.1") || norm_base.contains("localhost");
     let is_openrouter = norm_base.to_lowercase().contains("openrouter.ai");
     let client = http_client();
     let start = Instant::now();
@@ -460,7 +471,7 @@ pub async fn test_openai_connection(base_url: &str, api_key: &str, model: &str) 
     let build_req = |payload: &Value| {
         let mut r = client
             .post(&endpoint)
-            .timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(if is_local { 35 } else { 12 }))
             .json(payload);
         if !api_key.trim().is_empty() {
             r = r.bearer_auth(api_key.trim());

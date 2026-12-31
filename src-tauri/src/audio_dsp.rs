@@ -110,9 +110,9 @@ impl RnnoiseStream {
     }
 }
 
-/// Remove DC offset, reject quiet noise, and apply gentle RMS normalization (max gain 2.0×).
+/// Remove DC offset, reject quiet noise, and apply USB-mic-friendly RMS normalization (max gain 5.0×).
 pub fn normalize_speech_gentle(samples: &[f32]) -> Option<Vec<f32>> {
-    if samples.len() < 3200 {
+    if samples.len() < 2_400 {
         return None;
     }
     let mean = samples.iter().sum::<f32>() / samples.len() as f32;
@@ -128,13 +128,13 @@ pub fn normalize_speech_gentle(samples: &[f32]) -> Option<Vec<f32>> {
         }
     }
     let rms = (sq / centered.len() as f64).sqrt() as f32;
-    if rms < 0.010 || peak < 0.035 {
+    if rms < 0.004 || peak < 0.018 {
         return None;
     }
 
-    let target_rms = 0.11f32;
-    let max_safe_gain = 0.85 / peak.max(1e-6);
-    let gain = (target_rms / rms.max(1e-6)).min(2.0).min(max_safe_gain).max(1.0);
+    let target_rms = 0.12f32;
+    let max_safe_gain = 0.88 / peak.max(1e-6);
+    let gain = (target_rms / rms.max(1e-6)).min(5.0).min(max_safe_gain).max(1.0);
     if gain > 1.001 {
         for s in &mut centered {
             *s = (*s * gain).clamp(-1.0, 1.0);
@@ -388,7 +388,7 @@ mod tests {
             .collect();
         let norm = normalize_speech_gentle(&valid_speech).expect("should accept valid speech");
         let max_out = norm.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
-        assert!(max_out <= 0.05 * 2.01 && max_out > 0.09, "max_out={max_out}");
+        assert!(max_out <= 0.05 * 5.01 && max_out > 0.11, "max_out={max_out}");
     }
 
     #[test]

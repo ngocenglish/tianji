@@ -44,6 +44,7 @@ pub struct LocalSttStatus {
     pub model_name: Option<String>,
     pub vad_available: bool,
     pub rnnoise_available: bool,
+    pub tinyasr_available: bool,
     pub message: String,
 }
 
@@ -488,6 +489,7 @@ impl SttManager {
             model_name: Some(active_model),
             vad_available: vad_ok,
             rnnoise_available: true,
+            tinyasr_available: tiny_ok,
             message: msg,
         }
     }

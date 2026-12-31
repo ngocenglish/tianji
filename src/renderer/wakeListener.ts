@@ -30,8 +30,17 @@ export class WakeWordListener {
   private micDeviceId = "";
   private active = false;
   private cooldownUntil = 0;
+  private ipcChain: Promise<void> = Promise.resolve();
   private unsubAmp: (() => void) | null = null;
   private unsubUtt: (() => void) | null = null;
+
+  private enqueueIpc(fn: () => Promise<void> | undefined): Promise<void> {
+    const next = this.ipcChain.then(async () => {
+      await fn();
+    });
+    this.ipcChain = next.catch(() => {});
+    return next;
+  }
 
   constructor(callbacks: WakeListenerCallbacks) {
     this.callbacks = callbacks;
@@ -54,7 +63,7 @@ export class WakeWordListener {
   setMode(mode: WakeListenerMode): void {
     this.mode = mode;
     if (this.active) {
-      void window.tianji.setAudioMode?.(mode).catch(() => {});
+      void this.enqueueIpc(() => window.tianji.setAudioMode?.(mode));
     }
   }
 
@@ -111,13 +120,16 @@ export class WakeWordListener {
     this.updatePhrases(phrases);
     this.ensureSubscriptions();
     if (this.active) {
-      await window.tianji.setAudioMode?.(this.mode).catch(() => {});
+      await this.enqueueIpc(() => window.tianji.setAudioMode?.(this.mode)).catch(() => {});
       return;
     }
 
     this.active = true;
     try {
-      await window.tianji.startNativeAudio?.(this.mode, this.micDeviceId || undefined);
+      const targetMode = this.mode;
+      const targetMic = this.micDeviceId || undefined;
+      await this.enqueueIpc(() => window.tianji.startNativeAudio?.(targetMode, targetMic));
+      if (!this.active) return;
       this.callbacks.onStatus("listening");
     } catch (err) {
       this.active = false;
@@ -128,7 +140,7 @@ export class WakeWordListener {
 
   pause(): void {
     this.active = false;
-    void window.tianji.setAudioMode?.("off").catch(() => {});
+    void this.enqueueIpc(() => window.tianji.setAudioMode?.("off"));
     this.callbacks.onStatus("off");
   }
 
@@ -139,7 +151,7 @@ export class WakeWordListener {
 
   stop(): void {
     this.active = false;
-    void window.tianji.stopNativeAudio?.().catch(() => {});
+    void this.enqueueIpc(() => window.tianji.stopNativeAudio?.());
     if (this.unsubAmp) {
       this.unsubAmp();
       this.unsubAmp = null;

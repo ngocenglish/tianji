@@ -25,7 +25,7 @@ export interface SettingsControllerDeps {
   updateWakeToggleButton: () => void;
   updateDormantPillLabel: () => void;
   setIdleSubtitle: (cfg: TianjiConfig) => void;
-  showNotice: (text: string) => void;
+  showNotice: (text: string, tone?: "info" | "success" | "error") => void;
   liveClient: TianjiLiveClient;
   ttsPlayer: XiaoxiaoTtsPlayer;
   wakeListener: WakeWordListener;
@@ -41,13 +41,21 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
   const selectLlmProvider = document.getElementById("select-llm-provider") as HTMLSelectElement;
   const localPcSettingsGroup = document.getElementById("local-pc-settings-group") as HTMLDivElement;
   const localOllamaStatusEl = document.getElementById("local-ollama-status") as HTMLDivElement;
+  const localHwRecommendationEl = document.getElementById("local-hw-recommendation") as HTMLDivElement | null;
+  const localModelPresetChips = document.getElementById("local-model-preset-chips") as HTMLDivElement | null;
   const selectLocalModel = document.getElementById("select-local-model") as HTMLSelectElement;
+  const btnPullLocalModel = document.getElementById("btn-pull-local-model") as HTMLButtonElement | null;
   const btnRefreshLocalModels = document.getElementById("btn-refresh-local-models") as HTMLButtonElement;
+  const inputLocalCustomModel = document.getElementById("input-local-custom-model") as HTMLInputElement | null;
+  const btnUseCustomLocal = document.getElementById("btn-use-custom-local") as HTMLButtonElement | null;
+  const selectLocalVisionModel = document.getElementById("select-local-vision-model") as HTMLSelectElement | null;
+  const btnPullLocalVision = document.getElementById("btn-pull-local-vision") as HTMLButtonElement | null;
   const toggleLocalTools = document.getElementById("toggle-local-tools") as HTMLInputElement;
   const toggleLocalVision = document.getElementById("toggle-local-vision") as HTMLInputElement;
   const btnTestLocalOllama = document.getElementById("btn-test-local-ollama") as HTMLButtonElement;
   const geminiSettingsGroup = document.getElementById("gemini-settings-group") as HTMLDivElement;
   const inputGeminiModel = document.getElementById("input-gemini-model") as HTMLInputElement | null;
+  const btnTestGemini = document.getElementById("btn-test-gemini") as HTMLButtonElement | null;
   const openaiSettingsGroup = document.getElementById("openai-settings-group") as HTMLDivElement;
   const openaiPresetChips = document.getElementById("openai-preset-chips") as HTMLDivElement | null;
   const inputOpenaiUrl = document.getElementById("input-openai-url") as HTMLInputElement;
@@ -107,18 +115,122 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
   const btnSaveSettings = document.getElementById("btn-save-settings") as HTMLButtonElement;
   const btnQuitApp = document.getElementById("btn-quit-app") as HTMLButtonElement;
 
-  function populateLocalModelOptions(models: string[], activeModel: string): void {
-    const unique = Array.from(
-      new Set([activeModel, ...models].map((m) => m.trim()).filter((m) => m.length > 0))
+  const LOCAL_MODEL_PRESETS: Array<{ model: string; label: string }> = [
+    { model: "qwen2.5:3b", label: "3B Nhẹ · 2GB" },
+    { model: "qwen2.5:7b", label: "7B Khá · 5GB" },
+    { model: "qwen2.5:14b", label: "14B Mạnh · 9GB" },
+    { model: "qwen2.5:32b", label: "32B Pro · 20GB" },
+    { model: "qwen3:8b", label: "Qwen3 8B" },
+    { model: "qwen3:14b", label: "Qwen3 14B" },
+    { model: "qwen3:30b-a3b", label: "Qwen3 30B MoE" }
+  ];
+  let installedOllamaModels: string[] = [];
+  let recommendedLocalModel = "qwen2.5:3b";
+  let pullingLocalModel = false;
+
+  function syncLocalModelControls(selectedModel: string): void {
+    const isInstalled = installedOllamaModels.includes(selectedModel);
+    if (btnPullLocalModel && !pullingLocalModel) {
+      btnPullLocalModel.textContent = isInstalled ? "Đã cài ✓" : "Tải model";
+      btnPullLocalModel.disabled = isInstalled;
+    }
+    localModelPresetChips?.querySelectorAll<HTMLButtonElement>(".chip-btn").forEach((chip) => {
+      const m = chip.dataset.model || "";
+      chip.classList.toggle("active", m === selectedModel);
+      const preset = LOCAL_MODEL_PRESETS.find((p) => p.model === m);
+      if (preset) {
+        const star = m === recommendedLocalModel ? "★ " : "";
+        const tick = installedOllamaModels.includes(m) ? " ✓" : "";
+        chip.textContent = `${star}${preset.label}${tick}`;
+      }
+    });
+  }
+
+  function syncLocalVisionControls(selectedVision: string): void {
+    const isInstalled = installedOllamaModels.includes(selectedVision);
+    if (btnPullLocalVision && !pullingLocalModel) {
+      btnPullLocalVision.textContent = isInstalled ? "Đã cài ✓" : "Tải";
+      btnPullLocalVision.disabled = isInstalled;
+    }
+  }
+
+  function resolveSavableLocalModel(): string {
+    const chosen = selectLocalModel.value || deps.getConfig().localModel;
+    if (installedOllamaModels.length > 0 && !installedOllamaModels.includes(chosen)) {
+      return deps.getConfig().localModel;
+    }
+    return chosen;
+  }
+
+  function populateLocalVisionOptions(installed: string[], activeVision: string): void {
+    if (!selectLocalVisionModel) return;
+    const visionInstalled = installed.filter((m) =>
+      /vl|vision|llava|minicpm-v|gemma3/i.test(m)
     );
-    selectLocalModel.innerHTML = "";
+    const unique = Array.from(
+      new Set(
+        [activeVision, "qwen2.5vl:3b", "qwen2.5vl:7b", ...visionInstalled]
+          .map((m) => m.trim())
+          .filter((m) => m.length > 0)
+      )
+    );
+    selectLocalVisionModel.innerHTML = "";
     for (const modelName of unique) {
       const opt = document.createElement("option");
       opt.value = modelName;
-      opt.textContent = modelName;
-      selectLocalModel.appendChild(opt);
+      opt.textContent = installed.includes(modelName) ? `${modelName} ✓` : modelName;
+      selectLocalVisionModel.appendChild(opt);
     }
+    selectLocalVisionModel.value = activeVision;
+    syncLocalVisionControls(activeVision);
+  }
+
+  function populateLocalModelOptions(installed: string[], activeModel: string): void {
+    installedOllamaModels = Array.from(
+      new Set(installed.map((m) => m.trim()).filter((m) => m.length > 0))
+    );
+    selectLocalModel.innerHTML = "";
+
+    if (installedOllamaModels.length > 0) {
+      const instGroup = document.createElement("optgroup");
+      instGroup.label = "Đã cài trên máy (Ollama)";
+      for (const modelName of installedOllamaModels) {
+        const opt = document.createElement("option");
+        opt.value = modelName;
+        const rec = modelName === recommendedLocalModel ? " · ★ Gợi ý" : "";
+        opt.textContent = `${modelName} ✓${rec}`;
+        instGroup.appendChild(opt);
+      }
+      selectLocalModel.appendChild(instGroup);
+    }
+
+    const suggestions = Array.from(
+      new Set(
+        [
+          ...LOCAL_MODEL_PRESETS.map((p) => p.model),
+          activeModel
+        ]
+          .map((m) => m.trim())
+          .filter((m) => m.length > 0 && !installedOllamaModels.includes(m))
+      )
+    );
+    if (suggestions.length > 0) {
+      const sugGroup = document.createElement("optgroup");
+      sugGroup.label = "Model mạnh / gợi ý (nhấn Tải để cài)";
+      for (const modelName of suggestions) {
+        const opt = document.createElement("option");
+        opt.value = modelName;
+        const preset = LOCAL_MODEL_PRESETS.find((p) => p.model === modelName);
+        const rec = modelName === recommendedLocalModel ? " · ★ Gợi ý" : "";
+        const label = preset ? `${modelName} (${preset.label}${rec} · chưa tải)` : `${modelName} (chưa tải)`;
+        opt.textContent = label;
+        sugGroup.appendChild(opt);
+      }
+      selectLocalModel.appendChild(sugGroup);
+    }
+
     selectLocalModel.value = activeModel;
+    syncLocalModelControls(activeModel);
   }
 
   async function refreshLocalOllamaUi(): Promise<void> {
@@ -126,20 +238,91 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
     try {
       const status = await window.tianji.getLocalOllamaStatus();
       localOllamaStatusEl.textContent = status.message;
-      const preferred = selectLocalModel.value || status.activeModel || deps.getConfig().localModel;
+      let preferred = selectLocalModel.value || status.activeModel || deps.getConfig().localModel;
+      if (status.running && status.models.length > 0 && !status.models.includes(preferred)) {
+        preferred =
+          status.models.find((m) => !/vl|vision|llava/i.test(m)) ?? status.models[0];
+      }
       populateLocalModelOptions(status.models, preferred);
+      populateLocalVisionOptions(
+        status.models,
+        selectLocalVisionModel?.value || deps.getConfig().localVisionModel || "qwen2.5vl:3b"
+      );
     } catch (err) {
       localOllamaStatusEl.textContent =
         err instanceof Error ? err.message : "Không kiểm tra được trạng thái Ollama.";
     }
   }
 
-  function syncProviderVisibility(provider: LlmProvider): void {
+  async function pullAndActivateModel(targetModel: string, isVision = false): Promise<void> {
+    const clean = targetModel.trim();
+    if (!clean) {
+      deps.showNotice("Hãy nhập tên model Ollama hợp lệ.", "error");
+      return;
+    }
+    if (!window.tianji.pullLocalOllamaModel) {
+      deps.showNotice("Chưa hỗ trợ tải model Ollama trong phiên bản này.", "error");
+      return;
+    }
+    pullingLocalModel = true;
+    if (btnPullLocalModel) {
+      btnPullLocalModel.disabled = true;
+      btnPullLocalModel.textContent = "Đang tải...";
+    }
+    if (btnPullLocalVision) {
+      btnPullLocalVision.disabled = true;
+      btnPullLocalVision.textContent = "...";
+    }
+    if (btnUseCustomLocal) {
+      btnUseCustomLocal.disabled = true;
+      btnUseCustomLocal.textContent = "Đang tải...";
+    }
+    localOllamaStatusEl.textContent = `Đang tải ${clean} qua Ollama...`;
+    try {
+      const res = await window.tianji.pullLocalOllamaModel(clean);
+      deps.showNotice(res.message, res.ok ? "success" : "error");
+      localOllamaStatusEl.textContent = res.message;
+      if (res.ok) {
+        await refreshLocalOllamaUi();
+        if (isVision) {
+          populateLocalVisionOptions(installedOllamaModels, clean);
+          const saved = await window.tianji.saveConfig({
+            localVisionModel: clean
+          });
+          deps.setConfig(saved);
+        } else {
+          populateLocalModelOptions(installedOllamaModels, clean);
+          const saved = await window.tianji.saveConfig({
+            llmProvider: "local_pc",
+            localModel: clean,
+            localVisionModel: selectLocalVisionModel?.value || deps.getConfig().localVisionModel || "qwen2.5vl:3b",
+            localSupportsTools: toggleLocalTools.checked,
+            localSupportsVision: toggleLocalVision.checked
+          });
+          deps.setConfig(saved);
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Lỗi tải model ${clean}.`;
+      localOllamaStatusEl.textContent = msg;
+      deps.showNotice(msg, "error");
+    } finally {
+      pullingLocalModel = false;
+      if (btnUseCustomLocal) {
+        btnUseCustomLocal.disabled = false;
+        btnUseCustomLocal.textContent = "Tải/Dùng";
+      }
+      syncLocalModelControls(selectLocalModel.value || clean);
+      syncLocalVisionControls(selectLocalVisionModel?.value || deps.getConfig().localVisionModel || "qwen2.5vl:3b");
+    }
+  }
+
+  function syncProviderVisibility(provider: LlmProvider, refreshOllama = true): void {
     localPcSettingsGroup.classList.toggle("hidden", provider !== "local_pc");
     geminiSettingsGroup.classList.toggle("hidden", provider !== "gemini");
     openaiSettingsGroup.classList.toggle("hidden", provider !== "openai_compatible");
     anthropicSettingsGroup?.classList.toggle("hidden", provider !== "anthropic");
-    if (provider === "local_pc") {
+    if (provider === "local_pc" && refreshOllama) {
       void refreshLocalOllamaUi();
     }
   }
@@ -157,8 +340,12 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
     }
   }
 
-  async function refreshMicDevices(): Promise<void> {
+  async function refreshMicDevices(notifyUser = false): Promise<void> {
     if (!selectMicDevice) return;
+    if (notifyUser && btnRefreshMics) {
+      btnRefreshMics.disabled = true;
+      btnRefreshMics.textContent = "...";
+    }
     try {
       const saved = deps.getConfig().micDeviceId || "";
       selectMicDevice.innerHTML = "";
@@ -166,8 +353,10 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
       defOpt.value = "";
       defOpt.textContent = "Mặc định Windows";
       selectMicDevice.appendChild(defOpt);
+      let count = 0;
       if (window.tianji.listAudioInputs) {
         const nativeMics = await window.tianji.listAudioInputs();
+        count = nativeMics.length;
         for (const m of nativeMics) {
           const opt = document.createElement("option");
           opt.value = m.id;
@@ -178,8 +367,18 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
       selectMicDevice.value = Array.from(selectMicDevice.options).some((o) => o.value === saved)
         ? saved
         : "";
+      if (notifyUser) {
+        deps.showNotice(`Đã quét ${count} thiết bị micro.`, "success");
+      }
     } catch {
-      // Ignore enumeration errors
+      if (notifyUser) {
+        deps.showNotice("Không quét được danh sách micro.", "error");
+      }
+    } finally {
+      if (notifyUser && btnRefreshMics) {
+        btnRefreshMics.disabled = false;
+        btnRefreshMics.textContent = "Quét";
+      }
     }
   }
 
@@ -200,9 +399,17 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
             ? "Zipformer-30M-VI CPU (~46ms)"
             : "Whisper CPU Small";
         hardwareProfileStatus.textContent = `${hw.summary} · Gợi ý: ${recLabel}`;
+        recommendedLocalModel = hw.recommendedLocalModel || "qwen2.5:3b";
+        const recVision = hw.recommendedLocalVisionModel || "qwen2.5vl:3b";
+        if (localHwRecommendationEl) {
+          localHwRecommendationEl.textContent = `Gợi ý cho máy bạn: ${recommendedLocalModel} · Vision: ${recVision}`;
+        }
+        syncLocalModelControls(selectLocalModel.value || deps.getConfig().localModel);
       }
       if (btnInstallUniversalStt) {
-        if (sttStatus.available && sttStatus.vadAvailable) {
+        const tinyReady =
+          sttStatus.tinyasrAvailable ?? sttStatus.modelName === "tinyasr-vi-int4";
+        if (tinyReady) {
           btnInstallUniversalStt.textContent = "TinyASR tiếng Việt: Đã sẵn sàng ✓";
           btnInstallUniversalStt.disabled = true;
         } else {
@@ -219,10 +426,20 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
     deps.setConfig(cfg);
     sfx.enabled = cfg.sfxEnabled;
     selectLlmProvider.value = cfg.llmProvider;
-    populateLocalModelOptions([cfg.localModel], cfg.localModel);
-    toggleLocalTools.checked = cfg.localSupportsTools;
-    toggleLocalVision.checked = cfg.localSupportsVision;
-    syncProviderVisibility(cfg.llmProvider);
+    if (!pullingLocalModel) {
+      const hadInstalled = installedOllamaModels.length > 0;
+      populateLocalModelOptions(
+        hadInstalled ? installedOllamaModels : [],
+        cfg.localModel
+      );
+      populateLocalVisionOptions(
+        installedOllamaModels,
+        cfg.localVisionModel || "qwen2.5vl:3b"
+      );
+      toggleLocalTools.checked = cfg.localSupportsTools;
+      toggleLocalVision.checked = cfg.localSupportsVision;
+      syncProviderVisibility(cfg.llmProvider, cfg.llmProvider === "local_pc" && !hadInstalled);
+    }
     if (inputGeminiModel) {
       inputGeminiModel.value = cfg.geminiModel || "gemini-2.5-flash";
     }
@@ -301,15 +518,137 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
   }
 
   selectLlmProvider.addEventListener("change", () => {
-    syncProviderVisibility(selectLlmProvider.value as LlmProvider);
+    const provider = selectLlmProvider.value as LlmProvider;
+    void (async () => {
+      syncProviderVisibility(provider, false);
+      if (provider === "local_pc") {
+        await refreshLocalOllamaUi();
+        const saved = await window.tianji.saveConfig({
+          llmProvider: "local_pc",
+          localModel: selectLocalModel.value || deps.getConfig().localModel,
+          localSupportsTools: toggleLocalTools.checked,
+          localSupportsVision: toggleLocalVision.checked
+        });
+        deps.setConfig(saved);
+        return;
+      }
+      const saved = await window.tianji.saveConfig({ llmProvider: provider });
+      deps.setConfig(saved);
+    })();
   });
 
+  const persistLocalSettings = (): void => {
+    void (async () => {
+      const saved = await window.tianji.saveConfig({
+        llmProvider: selectLlmProvider.value === "local_pc" ? "local_pc" : undefined,
+        localModel: resolveSavableLocalModel(),
+        localVisionModel: selectLocalVisionModel?.value || deps.getConfig().localVisionModel || "qwen2.5vl:3b",
+        localSupportsTools: toggleLocalTools.checked,
+        localSupportsVision: toggleLocalVision.checked
+      });
+      deps.setConfig(saved);
+    })();
+  };
+
+  localModelPresetChips?.querySelectorAll<HTMLButtonElement>(".chip-btn").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const model = (chip.dataset.model || "").trim();
+      if (!model) return;
+      if (!Array.from(selectLocalModel.options).some((o) => o.value === model)) {
+        populateLocalModelOptions(installedOllamaModels, model);
+      } else {
+        selectLocalModel.value = model;
+        syncLocalModelControls(model);
+      }
+      if (installedOllamaModels.includes(model)) {
+        persistLocalSettings();
+        deps.showNotice(`Đã chọn model cục bộ ${model} ✓`, "success");
+      } else {
+        deps.showNotice(
+          `Model ${model} chưa tải trên máy — nhấn nút 'Tải model' để tải trực tiếp qua Ollama.`
+        );
+      }
+    });
+  });
+
+  selectLocalModel.addEventListener("change", () => {
+    const model = selectLocalModel.value;
+    syncLocalModelControls(model);
+    if (installedOllamaModels.length === 0 || installedOllamaModels.includes(model)) {
+      persistLocalSettings();
+    } else {
+      deps.showNotice(
+        `Model ${model} chưa tải trên máy — nhấn nút 'Tải model' để tải trực tiếp qua Ollama.`
+      );
+    }
+  });
+
+  btnPullLocalModel?.addEventListener("click", () => {
+    void pullAndActivateModel(selectLocalModel.value || deps.getConfig().localModel);
+  });
+
+  btnUseCustomLocal?.addEventListener("click", () => {
+    const custom = (inputLocalCustomModel?.value || "").trim();
+    if (!custom) {
+      deps.showNotice("Hãy nhập tên model Ollama (VD: llama3.1:8b, gemma3:27b).");
+      return;
+    }
+    if (installedOllamaModels.includes(custom)) {
+      populateLocalModelOptions(installedOllamaModels, custom);
+      persistLocalSettings();
+      deps.showNotice(`Đã chọn model cục bộ ${custom} ✓`, "success");
+      if (inputLocalCustomModel) inputLocalCustomModel.value = "";
+      return;
+    }
+    void pullAndActivateModel(custom).then(() => {
+      if (installedOllamaModels.includes(custom) && inputLocalCustomModel) {
+        inputLocalCustomModel.value = "";
+      }
+    });
+  });
+
+  inputLocalCustomModel?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      btnUseCustomLocal?.click();
+    }
+  });
+
+  window.tianji.onOllamaPullProgress?.((msg) => {
+    if (msg) {
+      localOllamaStatusEl.textContent = msg;
+    }
+  });
+
+  selectLocalVisionModel?.addEventListener("change", () => {
+    const vision = selectLocalVisionModel.value;
+    syncLocalVisionControls(vision);
+    persistLocalSettings();
+  });
+  btnPullLocalVision?.addEventListener("click", () => {
+    void pullAndActivateModel(
+      selectLocalVisionModel?.value || deps.getConfig().localVisionModel || "qwen2.5vl:3b",
+      true
+    );
+  });
+  toggleLocalTools.addEventListener("change", persistLocalSettings);
+  toggleLocalVision.addEventListener("change", persistLocalSettings);
+
   btnRefreshLocalModels.addEventListener("click", () => {
-    void refreshLocalOllamaUi();
+    void (async () => {
+      btnRefreshLocalModels.disabled = true;
+      btnRefreshLocalModels.textContent = "...";
+      try {
+        await refreshLocalOllamaUi();
+      } finally {
+        btnRefreshLocalModels.disabled = false;
+        btnRefreshLocalModels.textContent = "Quét";
+      }
+    })();
   });
 
   btnRefreshMics?.addEventListener("click", () => {
-    void refreshMicDevices();
+    void refreshMicDevices(true);
   });
   void refreshMicDevices();
   void refreshHardwareProfile();
@@ -335,6 +674,7 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
   });
 
   btnClearGrounderKey?.addEventListener("click", async () => {
+    if (inputGrounderKey) inputGrounderKey.value = "";
     const saved = await window.tianji.saveConfig({ clearGrounderApiKey: true });
     applyConfigToUi(saved);
     deps.showNotice("Đã xóa API Key riêng của Cloud Grounder.");
@@ -346,10 +686,14 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
     btnInstallUniversalStt.textContent = "Đang tải TinyASR...";
     try {
       const res = await window.tianji.installUniversalStt();
-      deps.showNotice(res.message);
+      deps.showNotice(res.message, res.ok ? "success" : "error");
+      if (!res.ok) {
+        btnInstallUniversalStt.disabled = false;
+        btnInstallUniversalStt.textContent = "Thử tải lại TinyASR tiếng Việt";
+      }
       void refreshHardwareProfile();
     } catch (err) {
-      deps.showNotice(err instanceof Error ? err.message : "Lỗi tải TinyASR tiếng Việt.");
+      deps.showNotice(err instanceof Error ? err.message : "Lỗi tải TinyASR tiếng Việt.", "error");
       btnInstallUniversalStt.disabled = false;
       btnInstallUniversalStt.textContent = "Thử tải lại TinyASR tiếng Việt";
     }
@@ -362,9 +706,31 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
   });
 
   btnClearAnthropicKey?.addEventListener("click", async () => {
+    if (inputAnthropicKey) inputAnthropicKey.value = "";
     const saved = await window.tianji.saveConfig({ clearAnthropicApiKey: true });
     applyConfigToUi(saved);
     deps.showNotice("Đã xóa Anthropic API Key.");
+  });
+
+  btnTestGemini?.addEventListener("click", async () => {
+    const saved = await window.tianji.saveConfig({
+      llmProvider: "gemini",
+      geminiModel: inputGeminiModel?.value.trim() || "gemini-2.5-flash",
+      apiKey: inputApiKey.value.trim() || undefined
+    });
+    inputApiKey.value = "";
+    applyConfigToUi(saved);
+    btnTestGemini.disabled = true;
+    btnTestGemini.textContent = "Đang kiểm tra Gemini...";
+    try {
+      const res = await window.tianji.testGeminiConnection?.();
+      if (res) deps.showNotice(res.message, res.ok ? "success" : "error");
+    } catch (err) {
+      deps.showNotice(err instanceof Error ? err.message : "Lỗi kiểm tra kết nối Gemini.", "error");
+    } finally {
+      btnTestGemini.disabled = false;
+      btnTestGemini.textContent = "Kiểm tra kết nối Gemini";
+    }
   });
 
   btnTestAnthropic?.addEventListener("click", async () => {
@@ -381,9 +747,9 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
     btnTestAnthropic.textContent = "Đang kiểm tra Claude...";
     try {
       const res = await window.tianji.testAnthropicConnection?.();
-      if (res) deps.showNotice(res.message);
+      if (res) deps.showNotice(res.message, res.ok ? "success" : "error");
     } catch (err) {
-      deps.showNotice(err instanceof Error ? err.message : "Lỗi kiểm tra kết nối Claude.");
+      deps.showNotice(err instanceof Error ? err.message : "Lỗi kiểm tra kết nối Claude.", "error");
     } finally {
       btnTestAnthropic.disabled = false;
       btnTestAnthropic.textContent = "Kiểm tra kết nối Claude";
@@ -410,9 +776,11 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
       if (selectAvatarMode) selectAvatarMode.value = "vrm_3d";
       deps.applyAvatarMode("vrm_3d");
       await window.tianji.saveConfig({ avatarMode: "vrm_3d" });
-      deps.showNotice(`Đã nạp nhân vật 3D VRM: ${name}`);
+      deps.showNotice(`Đã nạp nhân vật 3D VRM: ${name}`, "success");
     } catch (err) {
-      deps.showNotice(err instanceof Error ? err.message : "Không nạp được file .vrm.");
+      deps.showNotice(err instanceof Error ? err.message : "Không nạp được file .vrm.", "error");
+    } finally {
+      inputVrmFile.value = "";
     }
   });
 
@@ -420,10 +788,11 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
     try {
       const res = await window.tianji.openExtensionFolder?.();
       deps.showNotice(
-        res?.message || "Mở chrome://extensions → Load unpacked → chọn thư mục browser-extension."
+        res?.message || "Mở chrome://extensions → Load unpacked → chọn thư mục browser-extension.",
+        res?.ok ? "success" : "error"
       );
     } catch (err) {
-      deps.showNotice(err instanceof Error ? err.message : "Không mở được thư mục Extension.");
+      deps.showNotice(err instanceof Error ? err.message : "Không mở được thư mục Extension.", "error");
     }
   });
 
@@ -432,10 +801,10 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
     btnLaunchCdp.textContent = "Đang mở Chrome...";
     try {
       const res = await window.tianji.launchDebugBrowser();
-      deps.showNotice(res.message);
+      deps.showNotice(res.message, res.ok ? "success" : "error");
       void refreshMemoryCdpOverview();
     } catch (err) {
-      deps.showNotice(err instanceof Error ? err.message : "Không mở được Chrome Skydive.");
+      deps.showNotice(err instanceof Error ? err.message : "Không mở được Chrome Skydive.", "error");
     } finally {
       btnLaunchCdp.disabled = false;
       btnLaunchCdp.textContent = "Chrome CDP";
@@ -443,9 +812,18 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
   });
 
   btnTestLocalOllama.addEventListener("click", async () => {
+    const selected = selectLocalModel.value || deps.getConfig().localModel;
+    if (installedOllamaModels.length > 0 && !installedOllamaModels.includes(selected)) {
+      deps.showNotice(
+        `Model ${selected} chưa được tải — hãy nhấn 'Tải model' trước khi kiểm tra.`,
+        "error"
+      );
+      return;
+    }
     const saved = await window.tianji.saveConfig({
       llmProvider: selectLlmProvider.value as LlmProvider,
-      localModel: selectLocalModel.value || "qwen2.5:3b",
+      localModel: resolveSavableLocalModel(),
+      localVisionModel: selectLocalVisionModel?.value || deps.getConfig().localVisionModel || "qwen2.5vl:3b",
       localSupportsTools: toggleLocalTools.checked,
       localSupportsVision: toggleLocalVision.checked
     });
@@ -456,9 +834,9 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
     try {
       const res = await window.tianji.testLocalOllamaConnection();
       localOllamaStatusEl.textContent = res.message;
-      deps.showNotice(res.message);
+      deps.showNotice(res.message, res.ok ? "success" : "error");
     } catch (err) {
-      deps.showNotice(err instanceof Error ? err.message : "Lỗi kiểm tra Ollama cục bộ.");
+      deps.showNotice(err instanceof Error ? err.message : "Lỗi kiểm tra Ollama cục bộ.", "error");
     } finally {
       btnTestLocalOllama.disabled = false;
       btnTestLocalOllama.textContent = "Kiểm tra kết nối PC (Ollama)";
@@ -466,6 +844,7 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
   });
 
   btnClearOpenaiKey.addEventListener("click", async () => {
+    inputOpenaiKey.value = "";
     const saved = await window.tianji.saveConfig({ clearOpenaiApiKey: true });
     applyConfigToUi(saved);
     deps.showNotice("Đã xóa OpenAI-Compatible API Key.");
@@ -487,13 +866,17 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
     btnTestOpenai.textContent = "Đang kiểm tra...";
     try {
       const res = await window.tianji.testOpenAIConnection();
-      deps.showNotice(res.message);
+      deps.showNotice(res.message, res.ok ? "success" : "error");
     } catch (err) {
-      deps.showNotice(err instanceof Error ? err.message : "Lỗi kiểm tra kết nối LLM.");
+      deps.showNotice(err instanceof Error ? err.message : "Lỗi kiểm tra kết nối LLM.", "error");
     } finally {
       btnTestOpenai.disabled = false;
       btnTestOpenai.textContent = "Kiểm tra kết nối LLM";
     }
+  });
+
+  toggleSfx.addEventListener("change", () => {
+    sfx.enabled = toggleSfx.checked;
   });
 
   toggleEtherealVoice.addEventListener("change", () => {
@@ -509,80 +892,108 @@ export function createSettingsController(deps: SettingsControllerDeps): Settings
       );
       return;
     }
-    const style = selectVoiceStyle.value;
-    const sample =
-      style === "guofeng_zh"
-        ? "天机系统已就绪，请主人吩咐。"
-        : style === "guofeng_bilingual"
-        ? "天机在此 — Hệ thống Thiên Cơ đã sẵn sàng."
-        : inputReadyGreeting.value.trim() || DEFAULT_READY_GREETING;
+    const style = selectVoiceStyle.value as VoiceStyle;
+    const isViVoice = chosen.startsWith("vi-");
+    const effectiveStyle: VoiceStyle = isViVoice ? "guofeng_vi" : style;
+    const sample = isViVoice
+      ? inputReadyGreeting.value.trim() || DEFAULT_READY_GREETING
+      : style === "guofeng_zh"
+      ? "天机系统已就绪，请主人吩咐。"
+      : style === "guofeng_bilingual"
+      ? "天机在此 — Hệ thống Thiên Cơ đã sẵn sàng."
+      : inputReadyGreeting.value.trim() || DEFAULT_READY_GREETING;
     deps.ttsPlayer.stop();
-    void deps.ttsPlayer.enqueue(sample, chosen);
+    void deps.ttsPlayer.enqueue(sample, chosen, effectiveStyle);
   });
 
   btnSaveSettings.addEventListener("click", async () => {
-    const saved = await window.tianji.saveConfig({
-      llmProvider: selectLlmProvider.value as LlmProvider,
-      localModel: selectLocalModel.value || "qwen2.5:3b",
-      localSupportsTools: toggleLocalTools.checked,
-      localSupportsVision: toggleLocalVision.checked,
-      skydiveMode: selectSkydiveMode.value as SkydiveMode,
-      sttModel: selectSttModel.value as SttModelPref,
-      micDeviceId: selectMicDevice?.value ?? "",
-      neuralAudioFilter: toggleNeuralAudioFilter?.checked ?? true,
-      avatarMode: (selectAvatarMode?.value as AvatarMode) || "maiden_25d",
-      apiKey: inputApiKey.value.trim() || undefined,
-      geminiModel: inputGeminiModel?.value.trim() || "gemini-2.5-flash",
-      openaiBaseUrl: inputOpenaiUrl.value.trim(),
-      openaiModel: inputOpenaiModel.value.trim() || "qwen2.5:7b",
-      openaiApiKey: inputOpenaiKey.value.trim() || undefined,
-      openaiSupportsTools: toggleOpenaiTools.checked,
-      openaiSupportsVision: toggleOpenaiVision.checked,
-      anthropicBaseUrl: inputAnthropicUrl?.value.trim() || "https://api.anthropic.com",
-      anthropicModel: inputAnthropicModel?.value.trim() || "claude-sonnet-4-5",
-      anthropicApiKey: inputAnthropicKey?.value.trim() || undefined,
-      anthropicSupportsVision: toggleAnthropicVision?.checked ?? true,
-      grounderBaseUrl: inputGrounderUrl?.value.trim() ?? "",
-      grounderModel: inputGrounderModel?.value.trim() ?? "",
-      grounderApiKey: inputGrounderKey?.value.trim() || undefined,
-      voice: selectVoicePreset.value || "zh-CN-XiaoxiaoNeural",
-      voiceStyle: selectVoiceStyle.value as VoiceStyle,
-      etherealVoiceEffect: toggleEtherealVoice.checked,
-      thinkingLevel: selectThinking.value as ThinkingLevel,
-      screenVisionFpsMs: Number(inputVisionInterval.value) || 1500,
-      sfxEnabled: toggleSfx.checked,
-      confirmSensitiveActions: toggleConfirm.checked,
-      autoLaunch: toggleAutolaunch.checked,
-      startHidden: toggleStartHidden.checked,
-      wakeWordEnabled: toggleWakeWord.checked,
-      wakePhrases: parseWakePhrases(inputWakePhrases.value),
-      readyGreeting: inputReadyGreeting.value.trim() || DEFAULT_READY_GREETING,
-      autoGreetOnAwaken: toggleAutoGreet.checked,
-      autoSleepSeconds: Math.max(0, Math.min(600, Number(inputAutoSleep.value) || 0))
-    });
-    inputApiKey.value = "";
-    inputOpenaiKey.value = "";
-    if (inputAnthropicKey) inputAnthropicKey.value = "";
-    if (inputGrounderKey) inputGrounderKey.value = "";
-    applyConfigToUi(saved);
-    const micChanged = deps.wakeListener.configureAudio(
-      saved.micDeviceId || "",
-      saved.neuralAudioFilter ?? true
-    );
-    if (saved.wakeWordEnabled && deps.getAssistantState() === "dormant" && !deps.isKilled()) {
-      if (micChanged && deps.wakeListener.isRunning()) {
+    const selectedLocal = selectLocalModel.value || deps.getConfig().localModel;
+    const localUninstalled =
+      installedOllamaModels.length > 0 && !installedOllamaModels.includes(selectedLocal);
+    const savableLocal = resolveSavableLocalModel();
+    const clampedVisionMs = Math.max(800, Math.min(5000, Number(inputVisionInterval.value) || 1500));
+    const clampedAutoSleep = Math.max(0, Math.min(600, Number(inputAutoSleep.value) || 0));
+
+    btnSaveSettings.disabled = true;
+    btnSaveSettings.textContent = "Đang lưu...";
+    try {
+      const saved = await window.tianji.saveConfig({
+        llmProvider: selectLlmProvider.value as LlmProvider,
+        localModel: savableLocal,
+        localVisionModel: selectLocalVisionModel?.value || deps.getConfig().localVisionModel || "qwen2.5vl:3b",
+        localSupportsTools: toggleLocalTools.checked,
+        localSupportsVision: toggleLocalVision.checked,
+        skydiveMode: selectSkydiveMode.value as SkydiveMode,
+        sttModel: selectSttModel.value as SttModelPref,
+        micDeviceId: selectMicDevice?.value ?? "",
+        neuralAudioFilter: toggleNeuralAudioFilter?.checked ?? true,
+        avatarMode: (selectAvatarMode?.value as AvatarMode) || "maiden_25d",
+        apiKey: inputApiKey.value.trim() || undefined,
+        geminiModel: inputGeminiModel?.value.trim() || "gemini-2.5-flash",
+        openaiBaseUrl: inputOpenaiUrl.value.trim(),
+        openaiModel: inputOpenaiModel.value.trim() || "qwen2.5:7b",
+        openaiApiKey: inputOpenaiKey.value.trim() || undefined,
+        openaiSupportsTools: toggleOpenaiTools.checked,
+        openaiSupportsVision: toggleOpenaiVision.checked,
+        anthropicBaseUrl: inputAnthropicUrl?.value.trim() || "https://api.anthropic.com",
+        anthropicModel: inputAnthropicModel?.value.trim() || "claude-sonnet-4-5",
+        anthropicApiKey: inputAnthropicKey?.value.trim() || undefined,
+        anthropicSupportsVision: toggleAnthropicVision?.checked ?? true,
+        grounderBaseUrl: inputGrounderUrl?.value.trim() ?? "",
+        grounderModel: inputGrounderModel?.value.trim() ?? "",
+        grounderApiKey: inputGrounderKey?.value.trim() || undefined,
+        voice: selectVoicePreset.value || "zh-CN-XiaoxiaoNeural",
+        voiceStyle: selectVoiceStyle.value as VoiceStyle,
+        etherealVoiceEffect: toggleEtherealVoice.checked,
+        thinkingLevel: selectThinking.value as ThinkingLevel,
+        screenVisionFpsMs: clampedVisionMs,
+        sfxEnabled: toggleSfx.checked,
+        confirmSensitiveActions: toggleConfirm.checked,
+        autoLaunch: toggleAutolaunch.checked,
+        startHidden: toggleStartHidden.checked,
+        wakeWordEnabled: toggleWakeWord.checked,
+        wakePhrases: parseWakePhrases(inputWakePhrases.value),
+        readyGreeting: inputReadyGreeting.value.trim() || DEFAULT_READY_GREETING,
+        autoGreetOnAwaken: toggleAutoGreet.checked,
+        autoSleepSeconds: clampedAutoSleep
+      });
+      inputApiKey.value = "";
+      inputOpenaiKey.value = "";
+      if (inputAnthropicKey) inputAnthropicKey.value = "";
+      if (inputGrounderKey) inputGrounderKey.value = "";
+      applyConfigToUi(saved);
+      const micChanged = deps.wakeListener.configureAudio(
+        saved.micDeviceId || "",
+        saved.neuralAudioFilter ?? true
+      );
+      if (saved.wakeWordEnabled && deps.getAssistantState() === "dormant" && !deps.isKilled()) {
+        if (micChanged && deps.wakeListener.isRunning()) {
+          deps.wakeListener.pause();
+        }
+        void deps.wakeListener.resume(saved.wakePhrases);
+      } else if (!saved.wakeWordEnabled) {
         deps.wakeListener.pause();
+        deps.updateDormantPillLabel();
       }
-      void deps.wakeListener.resume(saved.wakePhrases);
-    } else if (!saved.wakeWordEnabled) {
-      deps.wakeListener.pause();
-      deps.updateDormantPillLabel();
+      sfx.playActionPulse();
+      if (localUninstalled) {
+        deps.showNotice(
+          `Đã lưu cấu hình (model ${selectedLocal} chưa tải nên tạm giữ ${savableLocal} — nhấn 'Tải model' để cài).`,
+          "info"
+        );
+      } else {
+        deps.showNotice("Đã lưu cấu hình Linh Thạch.", "success");
+      }
+    } catch (err) {
+      deps.showNotice(err instanceof Error ? err.message : "Lỗi lưu cấu hình Linh Thạch.", "error");
+    } finally {
+      btnSaveSettings.disabled = false;
+      btnSaveSettings.textContent = "Lưu Linh Thạch";
     }
-    sfx.playActionPulse();
-    deps.showNotice("Đã lưu cấu hình Linh Thạch.");
   });
 
   btnClearKey.addEventListener("click", async () => {
+    inputApiKey.value = "";
     const saved = await window.tianji.saveConfig({ clearApiKey: true });
     applyConfigToUi(saved);
     deps.showNotice("Đã xóa API Key lưu cục bộ.");

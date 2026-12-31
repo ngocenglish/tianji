@@ -26,9 +26,10 @@ use hardware::{detect_hardware_profile, HardwareProfile};
 use media_session::MediaSessionInfo;
 use native_audio::{list_audio_inputs, AudioInputDevice, NativeAudioController};
 use llm::{
-    create_live_session, get_local_ollama_status, run_text_turn, test_anthropic_connection,
-    test_openai_connection, translate_to_vietnamese, LiveSessionCredentials, LocalOllamaStatus,
-    LlmState, OpenAITestResult, TextCommandFallbackResult, OLLAMA_OPENAI_BASE_URL,
+    create_live_session, get_local_ollama_status, pull_local_ollama_model, run_text_turn,
+    test_anthropic_connection, test_gemini_connection, test_openai_connection,
+    translate_to_vietnamese, LiveSessionCredentials, LocalOllamaStatus, LlmState,
+    OpenAITestResult, TextCommandFallbackResult, OLLAMA_OPENAI_BASE_URL,
 };
 use safety::{SafetyController, SafetyStatus};
 use serde::{Deserialize, Serialize};
@@ -147,13 +148,15 @@ async fn synthesize_speech_cmd(
     state: State<'_, AppState>,
     text: String,
     voice_override: Option<String>,
+    voice_style_override: Option<String>,
 ) -> Result<SpeechSynthesisResult, String> {
-    let (cfg_voice, voice_style) = state
+    let (cfg_voice, cfg_voice_style) = state
         .config
         .lock()
         .map(|g| (g.voice.clone(), g.voice_style.clone()))
         .unwrap_or_else(|_| (config::DEFAULT_VOICE.into(), "guofeng_zh".into()));
     let voice = voice_override.unwrap_or(cfg_voice);
+    let voice_style = voice_style_override.unwrap_or(cfg_voice_style);
     synthesize_edge_speech(&text, &voice, &voice_style).await
 }
 
@@ -183,6 +186,12 @@ async fn translate_to_vietnamese_cmd(
 ) -> Result<String, String> {
     let cfg = state.config.lock().map(|g| g.clone()).map_err(|_| "Config lock poisoned")?;
     translate_to_vietnamese(&cfg, &zh_text).await
+}
+
+#[tauri::command]
+async fn test_gemini_connection_cmd(state: State<'_, AppState>) -> Result<OpenAITestResult, String> {
+    let cfg = state.config.lock().map(|g| g.clone()).map_err(|_| "Config lock poisoned")?;
+    Ok(test_gemini_connection(&cfg.effective_gemini_key(), &cfg.gemini_model).await)
 }
 
 #[tauri::command]
@@ -230,6 +239,14 @@ async fn get_local_ollama_status_cmd(state: State<'_, AppState>) -> Result<Local
         .map(|g| g.local_model.clone())
         .unwrap_or_else(|_| config::DEFAULT_LOCAL_MODEL.into());
     Ok(get_local_ollama_status(&model).await)
+}
+
+#[tauri::command]
+async fn pull_local_ollama_model_cmd(app: AppHandle, model: String) -> Result<SimpleResult, String> {
+    match pull_local_ollama_model(&app, &model).await {
+        Ok(message) => Ok(SimpleResult { ok: true, message }),
+        Err(message) => Ok(SimpleResult { ok: false, message }),
+    }
 }
 
 #[tauri::command]
@@ -719,11 +736,13 @@ pub fn run() {
             synthesize_speech_cmd,
             send_text_turn_cmd,
             translate_to_vietnamese_cmd,
+            test_gemini_connection_cmd,
             test_openai_connection_cmd,
             test_anthropic_connection_cmd,
             get_hardware_profile_cmd,
             install_universal_stt_cmd,
             get_local_ollama_status_cmd,
+            pull_local_ollama_model_cmd,
             test_local_ollama_connection_cmd,
             get_local_stt_status_cmd,
             list_audio_inputs_cmd,

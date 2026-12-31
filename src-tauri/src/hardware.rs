@@ -16,7 +16,27 @@ pub struct HardwareProfile {
     pub has_nvidia_cuda: bool,
     pub recommended_threads: usize,
     pub recommended_stt: String,
+    pub recommended_local_model: String,
+    pub recommended_local_vision_model: String,
     pub summary: String,
+}
+
+pub fn recommend_local_models(
+    vram_mb: u64,
+    ram_total_gb: f32,
+    has_nvidia_cuda: bool,
+) -> (&'static str, &'static str) {
+    if has_nvidia_cuda && vram_mb >= 22_000 {
+        ("qwen2.5:32b", "qwen2.5vl:7b")
+    } else if has_nvidia_cuda && vram_mb >= 11_000 {
+        ("qwen2.5:14b", "qwen2.5vl:7b")
+    } else if has_nvidia_cuda && vram_mb >= 5_500 {
+        ("qwen2.5:7b", "qwen2.5vl:7b")
+    } else if ram_total_gb >= 24.0 {
+        ("qwen2.5:7b", "qwen2.5vl:3b")
+    } else {
+        ("qwen2.5:3b", "qwen2.5vl:3b")
+    }
 }
 
 static HARDWARE_CACHE: OnceLock<HardwareProfile> = OnceLock::new();
@@ -140,6 +160,9 @@ fn compute_hardware_profile() -> HardwareProfile {
 
     let summary = format!("{cpu_threads} luồng CPU · {ram_total_gb:.1} GB RAM · {gpu_label}");
 
+    let (rec_local, rec_local_vision) =
+        recommend_local_models(vram_mb, ram_total_gb, has_nvidia_cuda);
+
     HardwareProfile {
         cpu_threads,
         ram_total_gb,
@@ -149,6 +172,8 @@ fn compute_hardware_profile() -> HardwareProfile {
         has_nvidia_cuda,
         recommended_threads,
         recommended_stt,
+        recommended_local_model: rec_local.to_string(),
+        recommended_local_vision_model: rec_local_vision.to_string(),
         summary,
     }
 }
@@ -175,5 +200,16 @@ mod tests {
             p.recommended_stt.as_str(),
             "tinyasr_vi" | "accurate_turbo" | "zipformer_vi" | "fast_small"
         ));
+        assert!(!p.recommended_local_model.is_empty());
+        assert!(!p.recommended_local_vision_model.is_empty());
+    }
+
+    #[test]
+    fn test_recommend_local_models_tiers() {
+        assert_eq!(recommend_local_models(24_576, 32.0, true), ("qwen2.5:32b", "qwen2.5vl:7b"));
+        assert_eq!(recommend_local_models(12_288, 32.0, true), ("qwen2.5:14b", "qwen2.5vl:7b"));
+        assert_eq!(recommend_local_models(8_192, 16.0, true), ("qwen2.5:7b", "qwen2.5vl:7b"));
+        assert_eq!(recommend_local_models(0, 32.0, false), ("qwen2.5:7b", "qwen2.5vl:3b"));
+        assert_eq!(recommend_local_models(4_096, 16.0, true), ("qwen2.5:3b", "qwen2.5vl:3b"));
     }
 }
