@@ -1,12 +1,12 @@
 [package]
 name = "tianji"
-version = "2.0.0"
+version = "2.7.2"
 edition = "2021"
 description = "TianJi (天机) — Guofeng Windows Personal AI Assistant & Computer-Use Agent"
 
 [lib]
 name = "tianji_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -32,8 +32,9 @@ urlencoding = "2"
 chrono = { version = "0.4", features = ["clock"] }
 dirs = "6"
 once_cell = "1"
+tinyasr = "0.1.0"
+flate2 = "1"
 nnnoiseless = "0.5"
-libloading = "0.9"
 cpal = "0.15"
 
 [target.'cfg(windows)'.dependencies]
@@ -52,6 +53,7 @@ windows = { version = "0.58", features = [
   "Win32_System_Variant",
   "Win32_System_LibraryLoader",
   "Win32_UI_Shell",
+  "Win32_Security_Cryptography",
   "Foundation",
   "Foundation_Collections",
   "Media_Control",

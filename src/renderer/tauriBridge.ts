@@ -6,7 +6,6 @@ import type {
   HardwareProfile,
   HighlightPayload,
   LocalOllamaStatus,
-  LocalSttResult,
   LocalSttStatus,
   MemoryOverview,
   OpenAITestResult,
@@ -20,26 +19,8 @@ import type {
   TianjiConfig,
   TianjiConfigUpdate,
   ToolExecutionResult,
-  VadChunkResult,
   VoiceCatalogItem
 } from "../shared/types";
-
-function float32ToPcm16Base64(samples: Float32Array): string {
-  const len = samples.length;
-  const bytes = new Uint8Array(len * 2);
-  const view = new DataView(bytes.buffer);
-  for (let i = 0; i < len; i++) {
-    const s = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-  }
-  // Chunked btoa to avoid call stack limits on longer commands
-  let bin = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(bin);
-}
 
 function subscribe<T>(eventName: string, callback: (payload: T) => void): () => void {
   let active = true;
@@ -85,13 +66,6 @@ const bridge: TianjiBridge = {
   getLocalOllamaStatus: () => invoke<LocalOllamaStatus>("get_local_ollama_status_cmd"),
   testLocalOllamaConnection: () => invoke<OpenAITestResult>("test_local_ollama_connection_cmd"),
   getLocalSttStatus: () => invoke<LocalSttStatus>("get_local_stt_status_cmd"),
-  pushAudioVadFrame: (samples: Float32Array, mode: "wake" | "command") =>
-    invoke<VadChunkResult>("audio_vad_push_cmd", {
-      pcm16Base64: float32ToPcm16Base64(samples),
-      mode
-    }),
-  resetAudioVad: (mode: "wake" | "command") =>
-    invoke<void>("audio_vad_reset_cmd", { mode }),
   listAudioInputs: () => invoke<AudioInputDevice[]>("list_audio_inputs_cmd"),
   startNativeAudio: (mode: "off" | "wake" | "command" | "ptt", deviceName?: string) =>
     invoke<void>("start_native_audio_cmd", { mode, deviceName: deviceName ?? null }),
@@ -106,16 +80,6 @@ const bridge: TianjiBridge = {
     subscribe<number>("audio:amplitude", callback),
   onSttUtterance: (callback: (ev: SttUtteranceEvent) => void) =>
     subscribe<SttUtteranceEvent>("stt:utterance", callback),
-  transcribeLocalAudio: (
-    samples: Float32Array,
-    mode: "wake" | "command",
-    wakePhrases: string[]
-  ) =>
-    invoke<LocalSttResult>("transcribe_local_audio_cmd", {
-      pcm16Base64: float32ToPcm16Base64(samples),
-      mode,
-      wakePhrases
-    }),
   getTelemetrySummary: () => invoke<TelemetrySummary>("get_telemetry_summary_cmd"),
   getMemoryOverview: () => invoke<MemoryOverview>("get_memory_overview_cmd"),
   launchDebugBrowser: () => invoke<{ ok: boolean; message: string }>("launch_debug_browser_cmd"),

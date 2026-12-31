@@ -12,10 +12,10 @@ mod safety;
 mod stt;
 mod tools;
 mod tts;
+mod util;
 mod win_native;
 mod youtube;
 
-use audio_dsp::{AudioPipeline, VadChunkResult};
 use config::{
     female_voice_catalog, load_config, save_config, StoredConfig, TianjiConfig, TianjiConfigUpdate,
     VoiceCatalogItem,
@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use stt::{install_universal_cpu_stt, LocalSttResult, LocalSttStatus, SttManager};
+use stt::{install_universal_cpu_stt, LocalSttStatus, SttManager};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, State};
@@ -65,7 +65,6 @@ pub struct AppState {
     pub safety: Arc<SafetyController>,
     pub ext: Arc<ExtensionBridge>,
     pub stt: Arc<SttManager>,
-    pub audio_dsp: Arc<AudioPipeline>,
     pub native_audio: Arc<NativeAudioController>,
     pub llm: Arc<LlmState>,
     pub tool_ctx: Arc<ToolContext>,
@@ -252,27 +251,6 @@ fn get_local_stt_status_cmd(state: State<'_, AppState>) -> LocalSttStatus {
 }
 
 #[tauri::command]
-fn audio_vad_push_cmd(
-    state: State<'_, AppState>,
-    pcm16_base64: String,
-    mode: String,
-) -> VadChunkResult {
-    let neural_filter = state
-        .config
-        .lock()
-        .map(|g| g.neural_audio_filter)
-        .unwrap_or(true);
-    state
-        .audio_dsp
-        .process_chunk(&pcm16_base64, &mode, neural_filter)
-}
-
-#[tauri::command]
-fn audio_vad_reset_cmd(state: State<'_, AppState>, mode: String) {
-    state.audio_dsp.reset(&mode);
-}
-
-#[tauri::command]
 fn list_audio_inputs_cmd() -> Vec<AudioInputDevice> {
     list_audio_inputs()
 }
@@ -335,27 +313,6 @@ async fn restore_media_cmd(resume: bool) {
         media_session::restore_media_after_listening(resume);
     })
     .await;
-}
-
-#[tauri::command]
-async fn transcribe_local_audio_cmd(
-    state: State<'_, AppState>,
-    pcm16_base64: String,
-    mode: String,
-    wake_phrases: Vec<String>,
-) -> Result<LocalSttResult, String> {
-    let start = std::time::Instant::now();
-    let cfg = state.config.lock().map(|g| g.clone()).map_err(|_| "Config lock poisoned")?;
-    let res = state
-        .stt
-        .transcribe(&pcm16_base64, &mode, &wake_phrases, &cfg)
-        .await?;
-    if mode == "command" && !res.text.is_empty() {
-        state
-            .db
-            .record_stt_latency(start.elapsed().as_millis() as u64, &res.engine);
-    }
-    Ok(res)
 }
 
 #[tauri::command]
@@ -502,10 +459,12 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let prov_local = MenuItemBuilder::with_id("prov_local", "PC Cục bộ (Ollama · 0đ)").build(app)?;
     let prov_gemini = MenuItemBuilder::with_id("prov_gemini", "Gemini API (Live + Flash)").build(app)?;
     let prov_openai = MenuItemBuilder::with_id("prov_openai", "OpenAI-Compatible (Custom)").build(app)?;
+    let prov_anthropic = MenuItemBuilder::with_id("prov_anthropic", "Anthropic Claude (Messages API)").build(app)?;
     let provider_menu = SubmenuBuilder::new(app, "Nguồn trí tuệ AI")
         .item(&prov_local)
         .item(&prov_gemini)
         .item(&prov_openai)
+        .item(&prov_anthropic)
         .build()?;
     let ext_item = MenuItemBuilder::with_id("open_ext", "Mở thư mục Extension Chrome").build(app)?;
     let kill_item = MenuItemBuilder::with_id("kill_switch", "Phong Ấn Khẩn Cấp (Alt+X)").build(app)?;
@@ -538,10 +497,11 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
                 let _ = app.emit("shortcut:toggle-listen", json!({}));
             }
-            "prov_local" | "prov_gemini" | "prov_openai" => {
+            "prov_local" | "prov_gemini" | "prov_openai" | "prov_anthropic" => {
                 let target = match ev.id().as_ref() {
                     "prov_local" => "local_pc",
                     "prov_openai" => "openai_compatible",
+                    "prov_anthropic" => "anthropic",
                     _ => "gemini",
                 };
                 if let Some(state) = app.try_state::<AppState>() {
@@ -613,20 +573,51 @@ fn spawn_hit_test_loop(app: AppHandle, hit_test: Arc<Mutex<HitTestState>>) {
     });
 }
 
+fn spawn_double_esc_watcher(app: AppHandle, safety: Arc<SafetyController>) {
+    #[cfg(windows)]
+    std::thread::spawn(move || {
+        use std::time::Instant;
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        let mut was_down = false;
+        let mut last_press: Option<Instant> = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(25));
+            let is_down = unsafe { (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0 };
+            if is_down && !was_down {
+                let now = Instant::now();
+                let is_double = last_press
+                    .map(|prev| now.duration_since(prev) <= Duration::from_millis(550))
+                    .unwrap_or(false);
+                last_press = Some(now);
+                if is_double && safety.is_recently_acting() && !safety.is_killed() {
+                    let st = safety.trip("Chủ nhân nhấn Esc 2 lần (Skydive dừng khẩn cấp)");
+                    let _ = app.emit("safety:killed", &st);
+                    last_press = None;
+                }
+            }
+            was_down = is_down;
+        }
+    });
+    #[cfg(not(windows))]
+    let _ = (app, safety);
+}
+
 pub fn run() {
     win_native::init_dpi_awareness();
     let cfg = load_config();
+    let config_arc = Arc::new(Mutex::new(cfg.clone()));
     let db = Arc::new(Database::open_default().expect("Failed to open SQLite DB"));
     let safety = Arc::new(SafetyController::new());
     let ext = Arc::new(ExtensionBridge::new());
     let stt = Arc::new(SttManager::default());
-    let audio_dsp = Arc::new(AudioPipeline::new());
     let native_audio = Arc::new(NativeAudioController::default());
     let llm = Arc::new(LlmState::default());
     let tool_ctx = Arc::new(ToolContext {
+        config: config_arc.clone(),
         db: db.clone(),
         safety: safety.clone(),
         ext: ext.clone(),
+        last_snapshot_id: Mutex::new(String::new()),
         last_elements: Mutex::new(Vec::new()),
     });
     let hit_test = Arc::new(Mutex::new(HitTestState {
@@ -636,12 +627,11 @@ pub fn run() {
     }));
 
     let state = AppState {
-        config: Arc::new(Mutex::new(cfg.clone())),
+        config: config_arc,
         db,
-        safety,
+        safety: safety.clone(),
         ext: ext.clone(),
         stt: stt.clone(),
-        audio_dsp,
         native_audio,
         llm,
         tool_ctx,
@@ -712,8 +702,9 @@ pub fn run() {
                 ext_clone.start_server().await;
             });
 
-            // Start 30ms Win32 click-through hit-test loop
+            // Start 30ms Win32 click-through hit-test loop & 25ms Skydive Double-Esc watcher
             spawn_hit_test_loop(handle.clone(), hit_test.clone());
+            spawn_double_esc_watcher(handle.clone(), safety.clone());
 
             if bg_boot {
                 let _ = handle.emit("app:background-boot", true);
@@ -735,8 +726,6 @@ pub fn run() {
             get_local_ollama_status_cmd,
             test_local_ollama_connection_cmd,
             get_local_stt_status_cmd,
-            audio_vad_push_cmd,
-            audio_vad_reset_cmd,
             list_audio_inputs_cmd,
             start_native_audio_cmd,
             stop_native_audio_cmd,
@@ -745,7 +734,6 @@ pub fn run() {
             get_now_playing_cmd,
             duck_media_cmd,
             restore_media_cmd,
-            transcribe_local_audio_cmd,
             get_telemetry_summary_cmd,
             get_memory_overview_cmd,
             launch_debug_browser_cmd,

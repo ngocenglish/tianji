@@ -2,6 +2,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -30,6 +31,141 @@ pub struct ConfirmationRequest {
     pub title: String,
     pub detail: String,
     pub action_summary: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingVoiceAction {
+    pub tool_name: String,
+    pub args: serde_json::Value,
+    pub summary_vi: String,
+    pub question_vi: String,
+    pub question_zh: String,
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceConfirmDecision {
+    Approve,
+    Deny,
+    Unrelated,
+}
+
+/// Diacritic-aware classifier for hands-free Vietnamese/English voice confirmations.
+/// Distinguishes "đúng" (Approve) from "dừng"/"đừng" (Deny) before normalized matching.
+pub fn classify_voice_confirmation(raw: &str) -> VoiceConfirmDecision {
+    let lower = raw
+        .trim()
+        .to_lowercase()
+        .trim_matches(|c: char| matches!(c, ',' | '.' | '!' | '?' | ':' | ';' | '"' | '\''))
+        .trim()
+        .to_string();
+    if lower.is_empty() {
+        return VoiceConfirmDecision::Unrelated;
+    }
+    let tokens: Vec<&str> = lower
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if tokens.is_empty() || tokens.len() > 8 {
+        return VoiceConfirmDecision::Unrelated;
+    }
+    let joined = tokens.join(" ");
+
+    const DENY_DIACRITIC_EXACT_OR_PHRASES: &[&str] = &[
+        "không",
+        "hủy",
+        "huỷ",
+        "hủy bỏ",
+        "huỷ bỏ",
+        "thôi",
+        "dừng",
+        "dừng lại",
+        "đừng",
+        "bỏ đi",
+        "không cần nữa",
+        "không tắt nữa",
+        "không làm",
+        "no",
+        "cancel",
+        "stop",
+        "abort",
+        "never mind",
+    ];
+    for p in DENY_DIACRITIC_EXACT_OR_PHRASES {
+        if joined == *p || tokens.contains(p) || joined.starts_with(&format!("{p} ")) {
+            return VoiceConfirmDecision::Deny;
+        }
+    }
+
+    let norm = crate::db::normalize_vn(&lower);
+    let norm_tokens: Vec<&str> = norm.split_whitespace().collect();
+    const DENY_NORM: &[&str] = &[
+        "khong", "huy", "huy bo", "thoi", "bo di", "dung lai", "dung tat", "dung lam",
+        "khong can nua",
+    ];
+    for p in DENY_NORM {
+        if norm == *p || norm_tokens.contains(p) || norm.starts_with(&format!("{p} ")) {
+            return VoiceConfirmDecision::Deny;
+        }
+    }
+
+    const APPROVE_DIACRITIC: &[&str] = &[
+        "đúng",
+        "đúng rồi",
+        "có",
+        "chắc",
+        "chắc chắn",
+        "xác nhận",
+        "đồng ý",
+        "ừ",
+        "ừm",
+        "vâng",
+        "dạ",
+        "được",
+        "làm đi",
+        "chạy đi",
+        "tắt đi",
+        "thực hiện",
+        "ok",
+        "oke",
+        "okay",
+        "yes",
+        "confirm",
+        "sure",
+        "yeah",
+        "yep",
+    ];
+    for p in APPROVE_DIACRITIC {
+        if joined == *p || tokens.contains(p) {
+            return VoiceConfirmDecision::Approve;
+        }
+    }
+
+    const APPROVE_NORM: &[&str] = &[
+        "co",
+        "chac",
+        "chac chan",
+        "xac nhan",
+        "dong y",
+        "duoc",
+        "vang",
+        "thuc hien",
+        "lam di",
+        "chay di",
+        "tat di",
+        "khoi dong di",
+        "dung roi",
+        "u",
+        "um",
+    ];
+    for p in APPROVE_NORM {
+        if norm == *p || norm_tokens.contains(p) {
+            return VoiceConfirmDecision::Approve;
+        }
+    }
+
+    VoiceConfirmDecision::Unrelated
 }
 
 static BLOCKED_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
@@ -135,6 +271,22 @@ struct InnerSafety {
 pub struct SafetyController {
     inner: Mutex<InnerSafety>,
     pending_confirms: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    pending_voice_action: Mutex<Option<PendingVoiceAction>>,
+    acting_count: AtomicUsize,
+    last_acted_at: Mutex<Option<Instant>>,
+}
+
+pub struct ActingGuard<'a> {
+    ctrl: &'a SafetyController,
+}
+
+impl<'a> Drop for ActingGuard<'a> {
+    fn drop(&mut self) {
+        self.ctrl.acting_count.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(mut g) = self.ctrl.last_acted_at.lock() {
+            *g = Some(Instant::now());
+        }
+    }
 }
 
 impl Default for SafetyController {
@@ -152,7 +304,29 @@ impl SafetyController {
                 last_cursor: None,
             }),
             pending_confirms: Mutex::new(HashMap::new()),
+            pending_voice_action: Mutex::new(None),
+            acting_count: AtomicUsize::new(0),
+            last_acted_at: Mutex::new(None),
         }
+    }
+
+    pub fn begin_acting(&self) -> ActingGuard<'_> {
+        self.acting_count.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut g) = self.last_acted_at.lock() {
+            *g = Some(Instant::now());
+        }
+        ActingGuard { ctrl: self }
+    }
+
+    pub fn is_recently_acting(&self) -> bool {
+        if self.acting_count.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        self.last_acted_at
+            .lock()
+            .ok()
+            .and_then(|g| g.map(|t| t.elapsed() <= Duration::from_secs(3)))
+            .unwrap_or(false)
     }
 
     pub fn is_killed(&self) -> bool {
@@ -184,6 +358,7 @@ impl SafetyController {
                 let _ = tx.send(false);
             }
         }
+        self.clear_pending_voice_action();
         self.status()
     }
 
@@ -193,7 +368,43 @@ impl SafetyController {
             g.reason = None;
             g.last_cursor = None;
         }
+        self.clear_pending_voice_action();
         self.status()
+    }
+
+    pub fn set_pending_voice_action(&self, action: PendingVoiceAction) {
+        if let Ok(mut g) = self.pending_voice_action.lock() {
+            *g = Some(action);
+        }
+    }
+
+    pub fn clear_pending_voice_action(&self) {
+        if let Ok(mut g) = self.pending_voice_action.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn take_pending_voice_action(&self) -> Option<PendingVoiceAction> {
+        if let Ok(mut g) = self.pending_voice_action.lock() {
+            if let Some(p) = g.take() {
+                if p.created_at.elapsed() <= Duration::from_secs(60) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn peek_pending_voice_action(&self) -> Option<PendingVoiceAction> {
+        if let Ok(mut g) = self.pending_voice_action.lock() {
+            if let Some(ref p) = *g {
+                if p.created_at.elapsed() <= Duration::from_secs(60) {
+                    return Some(p.clone());
+                }
+            }
+            *g = None;
+        }
+        None
     }
 
     pub fn assert_active(&self) -> Result<(), String> {
@@ -296,5 +507,51 @@ mod tests {
         assert!(sc.assert_active().is_err());
         sc.reset();
         assert!(!sc.is_killed());
+
+        assert!(!sc.is_recently_acting());
+        {
+            let _guard = sc.begin_acting();
+            assert!(sc.is_recently_acting());
+        }
+        assert!(sc.is_recently_acting());
+    }
+
+    #[test]
+    fn test_voice_confirmation_classifier_and_pending_state() {
+        for phrase in ["Có", "Chắc chắn", "Xác nhận", "Đúng rồi!", "Tắt đi", "OK", "Được"] {
+            assert_eq!(
+                classify_voice_confirmation(phrase),
+                VoiceConfirmDecision::Approve,
+                "Expected Approve for {phrase}"
+            );
+        }
+        for phrase in ["Không", "Hủy", "Dừng lại", "Đừng tắt", "Thôi", "Không chắc", "Cancel"] {
+            assert_eq!(
+                classify_voice_confirmation(phrase),
+                VoiceConfirmDecision::Deny,
+                "Expected Deny for {phrase}"
+            );
+        }
+        for phrase in ["Mở Chrome giúp tôi", "Mấy giờ rồi", "Tăng âm lượng"] {
+            assert_eq!(
+                classify_voice_confirmation(phrase),
+                VoiceConfirmDecision::Unrelated,
+                "Expected Unrelated for {phrase}"
+            );
+        }
+
+        let sc = SafetyController::new();
+        sc.set_pending_voice_action(PendingVoiceAction {
+            tool_name: "system_power".into(),
+            args: serde_json::json!({ "action": "shutdown" }),
+            summary_vi: "Tắt máy".into(),
+            question_vi: "Chủ nhân có chắc chắn muốn tắt máy không?".into(),
+            question_zh: "主人确定要关机吗？".into(),
+            created_at: Instant::now(),
+        });
+        assert!(sc.peek_pending_voice_action().is_some());
+        let taken = sc.take_pending_voice_action();
+        assert!(taken.is_some());
+        assert!(sc.peek_pending_voice_action().is_none());
     }
 }

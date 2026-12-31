@@ -1,6 +1,5 @@
 import * as THREE from "three";
-import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { VRMLoaderPlugin, type VRM } from "@pixiv/three-vrm";
+import type { VRM } from "@pixiv/three-vrm";
 import type { AssistantState, AvatarMode } from "../shared/types";
 import type { LipSyncFrame } from "./ttsPlayer";
 
@@ -179,6 +178,10 @@ export class GuofengAvatarStage {
     if (!this.vrmScene) throw new Error("Không khởi tạo được WebGL VRM.");
     const url = URL.createObjectURL(file);
     try {
+      const [{ GLTFLoader }, { VRMLoaderPlugin }] = await Promise.all([
+        import("three/examples/jsm/loaders/GLTFLoader.js"),
+        import("@pixiv/three-vrm")
+      ]);
       const loader = new GLTFLoader();
       loader.register((parser) => new VRMLoaderPlugin(parser));
       const gltf = await loader.loadAsync(url);

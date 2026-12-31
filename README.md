@@ -17,18 +17,19 @@ A native Windows personal AI assistant, interactive Guofeng companion, and compu
                            │ Tauri IPC (invoke / events)
 ┌──────────────────────────▼─────────────────────────────────────────────────┐
 │  Native Rust Core (src-tauri/src/)                                         │
-│  • win_native.rs  — Win32 SendInput, COM IUIAutomation BFS, GDI BitBlt    │
+│  • win_native/    — Win32 SendInput, COM IUIAutomation BFS, GDI BitBlt    │
 │                     + pure-Rust Set-of-Mark [1]..[60] JPEG renderer       │
 │  • db.rs          — Embedded SQLite (WAL): memories, routines, telemetry  │
-│  • ext_bridge.rs  — Local WebSocket server (127.0.0.1:18179) for Chrome   │
-│                     MV3 Extension (+ CDP :9222 fallback)                  │
+│  • ext_bridge.rs  — Local WebSocket server (127.0.0.1:18179, Origin-checked)│
+│                     for Chrome MV3 Extension (+ CDP :9222 fallback)        │
 │  • tts.rs         — Native Edge Neural TTS (Sec-MS-GEC WSS, Xiaoxiao)     │
 │  • hardware.rs    — Auto-detects CPU/RAM/GPU/VRAM for universal PC tuning   │
-│  • stt.rs         — Adaptive offline STT (`auto`): Zipformer-30M-VI CPU     │
-│                     (~46ms, 0đ) or CUDA Whisper + anti-loop hardening       │
-│  • llm.rs         — Universal LLM adapter (OpenAI-Compatible, Anthropic     │
+│  • stt.rs         — Pure-Rust TinyASR INT4 Vietnamese (`tinyasr_vi`, ~37MB) │
+│                     + Zipformer/CUDA Whisper fallback & anti-loop guard     │
+│  • llm/           — Universal LLM adapter (OpenAI-Compatible, Anthropic     │
 │                     Claude, Gemini, Ollama) with HTTP 400 auto-degrade &    │
 │                     prompt-based `<tool_call>` fallback for text-only LLMs  │
+│  • tools/         — Modular 25+ Windows/browser tool schemas & executors    │
 │  • safety.rs      — Tiered command filter, kill switch & hijack guard     │
 └──────────────────────────┬─────────────────────────────────────────────────┘
                            │ ws://127.0.0.1:18179
@@ -52,12 +53,10 @@ A native Windows personal AI assistant, interactive Guofeng companion, and compu
   - **One-Shot Wake Commands** — Say `"Tiểu Cơ, mở bài Có Mình Và Ta remix"` or `"Tiểu Linh ơi đóng tab YouTube"` in a single breath to execute instantly without waiting for a greeting.
   - **Auto Media Ducking** — Pauses playing YouTube/music via WinRT GSMTC while listening for commands and resumes automatically afterward if the command wasn't a new media action.
   - **Copilot Context Grounding & ASR Self-Healing** — Auto-attaches clipboard previews when referenced and heals minor Vietnamese phonetic slips (`"cờ rôm"` → `Chrome`, `"du túp"` → `YouTube`, `"vê ét cốt"` → `VS Code`).
-- **Hardware-Adaptive Free Offline Voice (`sttModel: "auto"`)**:
-  - Auto-profiles CPU threads, RAM, GPU vendor, and VRAM on startup.
-  - Uses **Zipformer-30M-RNNT-6000h** (~46ms on any CPU, zero GPU needed, zero hallucination) by default, upgrading automatically to CUDA `whisper-server.exe` when an NVIDIA GPU with ≥2 GB VRAM is present (with automatic GPU→CPU fallback).
-  - Hardened `whisper-server.exe` anti-loop decoding flags (`-mc 0 -et 2.2 -nth 0.6 -nf`) plus punctuation-stripped n-gram, unique-word ratio, and bigram flood filters.
-  - Includes a 1-click universal CPU STT bootstrapper (~45 MB: `sherpa-onnx` MT runtime + `Zipformer-30M-VI` + `Silero VAD v5`).
-  - Wake phrases (`"Tiểu Cơ"`, `"Tiểu Linh"`, customizable) via native Rust WASAPI `cpal` + RNNoise + Silero VAD v5.
+- **Hardware-Adaptive Free Offline Voice (`sttModel: "tinyasr_vi"`)**:
+  - Uses **TinyASR INT4 Vietnamese** (`tinyasr` pure-Rust crate + `TelegramMessenger/TinyASR` `vi.tzf` ~37 MB + `silero_vad.onnx`, verified by SHA-256) as the primary offline STT engine with zero external server processes and automatic punctuation.
+  - Supports **Legacy Zipformer-30M**, **CUDA `whisper-server.exe`**, **PhoWhisper**, and **Gemini 3.5 Flash Lite** fallbacks, with hardened anti-loop decoding and repetition filters.
+  - Wake phrases (`"Tiểu Cơ"`, `"Tiểu Linh"`, customizable) via native Rust WASAPI `cpal` + RNNoise + pure-Rust Silero VAD.
   - Native Rust **Microsoft Edge Neural TTS** defaulting to **Xiaoxiao (Natural) (Mainland)** (`zh-CN-XiaoxiaoNeural`, female voices only) with strict Pure Chinese (`guofeng_zh`) audio lock and `||VI||` subtitle separation.
 - **Universal LLM Compatibility** — Supports **Anthropic Claude** (native Messages API), **OpenAI-Compatible** with 1-click presets (**OpenAI, OpenRouter, DeepSeek, Groq, LM Studio, Ollama, vLLM**), **Local PC (Ollama)**, and **Google Gemini** (configurable model + 404 fallback). Automatically handles reasoning models (`o1`/`o3`/`DeepSeek-R1`/`QwQ`), prunes toolsets to 12 core tools for compact `≤4B` models, degrades gracefully on HTTP 400/422 (`temperature`, `tool_choice`, `stream`, `vision`), and falls back to **universal prompt-based `<tool_call>` JSON execution** for models without native function calling.
 
@@ -69,20 +68,24 @@ A native Windows personal AI assistant, interactive Guofeng companion, and compu
 tianji/
 ├── src-tauri/              # Tauri v2 + Rust backend
 │   ├── src/
-│   │   ├── config.rs       # config.json persistence & female voice allowlist
+│   │   ├── audio_dsp.rs    # Pure-Rust RNNoise + Silero VAD segmenter
+│   │   ├── config.rs       # DPAPI-encrypted config.json & voice allowlist
 │   │   ├── db.rs           # Embedded SQLite WAL (memories, routines, telemetry)
-│   │   ├── ext_bridge.rs   # Chrome MV3 Extension WS server (:18179) + CDP fallback
-│   │   ├── llm.rs          # Hybrid LLM router, SSE streaming & intent guard
+│   │   ├── ext_bridge.rs   # Origin-checked Chrome MV3 WS (:18179) + CDP
+│   │   ├── intents.rs      # Tier-1 <1ms deterministic Vietnamese intent router
+│   │   ├── interpreter.rs  # Default-Confirm run_code & protected file_ops
+│   │   ├── llm/            # Modular LLM adapters (openai, anthropic, gemini, prompt)
 │   │   ├── safety.rs       # Command classifier, kill switch & confirm broker
-│   │   ├── stt.rs          # whisper-server.exe + Gemini 3.5 Flash Lite STT
-│   │   ├── tools.rs        # 25 Windows & browser tool implementations
+│   │   ├── stt.rs          # Pure-Rust TinyASR + Zipformer/Whisper/Gemini STT
+│   │   ├── tools/          # Tool schemas & Windows/browser implementations
 │   │   ├── tts.rs          # Native Edge Neural TTS (Sec-MS-GEC + WSS)
-│   │   ├── win_native.rs   # Win32 SendInput, UIA BFS, GDI Set-of-Mark
+│   │   ├── util.rs         # Shared HTTP pool & UTF-8 safe truncation
+│   │   ├── win_native/     # Win32 input, GDI Set-of-Mark capture & UIA
 │   │   └── youtube.rs      # Direct YouTube search HTML parser
 │   └── tauri.conf.json
 ├── browser-extension/      # Chrome / Edge Manifest V3 bridge
 ├── src/
-│   ├── renderer/           # Guofeng Thủy Mặc 3D frontend + AudioWorklet + tauriBridge
+│   ├── renderer/           # Guofeng 3D UI, settingsController, transcriptView, orbInteraction
 │   └── shared/             # Shared TypeScript utilities & types
 └── tests/core.test.mjs     # Shared JS unit tests
 ```
@@ -93,7 +96,7 @@ tianji/
 
 ### Prerequisites
 - Windows 10/11 with WebView2 Runtime
-- Rust (`stable-x86_64-pc-windows-msvc`) + MSVC Build Tools
+- Rust (`stable-x86_64-pc-windows-msvc` + MSVC Build Tools, or `stable-x86_64-pc-windows-gnu` with MinGW64)
 - Node.js 20+
 
 ### Commands
@@ -138,7 +141,7 @@ The installer is output to:
 ## Safety Model
 - **Three-tier command classification**: `safe` (auto-run read-only queries), `confirm` (requires approval via the *Ấn Thẩm Duyệt* modal), and `blocked` (destructive disk/registry/credential commands refused).
 - **Physical cursor hijack guard**: Automatically trips the kill switch if the user moves the mouse significantly during automated clicks.
-- **Zero key exposure**: API keys remain local in `%APPDATA%\TianJi\config.json` and are masked in all UI views.
+- **Zero key exposure**: API keys are encrypted at rest via Windows DPAPI (`CryptProtectData`) in `%APPDATA%\TianJi\config.json`, protected from `file_ops` / `run_code` reads, and masked in all UI views.
 
 ---
 

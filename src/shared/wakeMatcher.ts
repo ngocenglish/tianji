@@ -1,5 +1,57 @@
+import type { VoiceStyle } from "./types";
+
 export const DEFAULT_WAKE_PHRASES = ["Tiểu Cơ", "Tiểu Linh"];
-export const DEFAULT_READY_GREETING = "Hệ thống Thiên Cơ đã sẵn sàng.";
+export const DEFAULT_READY_GREETING = "Hệ thống Thiên Cơ đã sẵn sàng, xin chủ nhân phân phó.";
+export const DEFAULT_SUBSEQUENT_GREETING_VI = "Có tôi.";
+export const DEFAULT_SUBSEQUENT_GREETING_ZH = "我在。";
+
+export interface WakeGreetingPayload {
+  spoken: string;
+  display: string;
+  viSubtitle?: string;
+}
+
+/**
+ * First wake greets solemnly ("...xin chủ nhân phân phó."); subsequent wakes
+ * in the same session respond crisply ("Có tôi." / "我在。").
+ */
+export function buildWakeGreeting(
+  isFirstWake: boolean,
+  voiceStyle: VoiceStyle,
+  customFirstGreeting?: string
+): WakeGreetingPayload {
+  const legacyShort = "Hệ thống Thiên Cơ đã sẵn sàng.";
+  const rawCustom = (customFirstGreeting ?? "").trim();
+  const firstVi =
+    !rawCustom || rawCustom === legacyShort ? DEFAULT_READY_GREETING : rawCustom;
+
+  if (!isFirstWake) {
+    if (voiceStyle === "guofeng_zh") {
+      return {
+        spoken: DEFAULT_SUBSEQUENT_GREETING_ZH,
+        display: DEFAULT_SUBSEQUENT_GREETING_ZH,
+        viSubtitle: DEFAULT_SUBSEQUENT_GREETING_VI
+      };
+    }
+    return {
+      spoken: DEFAULT_SUBSEQUENT_GREETING_VI,
+      display: DEFAULT_SUBSEQUENT_GREETING_VI
+    };
+  }
+
+  if (voiceStyle === "guofeng_zh") {
+    return {
+      spoken: "天机系统已就绪，请主人吩咐。",
+      display: "天机系统已就绪，请主人吩咐。",
+      viSubtitle: firstVi
+    };
+  }
+  if (voiceStyle === "guofeng_bilingual") {
+    const bilingual = `天机已就绪 — ${firstVi}`;
+    return { spoken: bilingual, display: bilingual };
+  }
+  return { spoken: firstVi, display: firstVi };
+}
 
 export interface WakeMatchResult {
   matched: boolean;

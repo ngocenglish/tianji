@@ -36,6 +36,39 @@ async function findYouTubeTab() {
   return all[0];
 }
 
+function normalizeVn(input) {
+  return String(input || "")
+    .toLowerCase()
+    .replace(/[đĐ]/g, "d")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function tabTitleMatches(title, url, rawQuery) {
+  const qNorm = normalizeVn(rawQuery);
+  if (!qNorm) return false;
+  const hay = normalizeVn(`${title || ""} ${url || ""}`);
+  if (hay.includes(qNorm)) return true;
+  const tokens = qNorm.split(" ").filter((w) => w.length >= 2);
+  if (tokens.length === 0) return false;
+  const hits = tokens.filter((tok) => hay.includes(tok)).length;
+  return hits * 100 >= tokens.length * 60;
+}
+
+async function findMatchingTab(target) {
+  const all = await chrome.tabs.query({});
+  const matches = all.filter((t) => tabTitleMatches(t.title, t.url, target));
+  if (matches.length === 0) return null;
+  return (
+    matches.find((t) => t.audible) ||
+    matches.find((t) => t.active) ||
+    matches[0]
+  );
+}
+
 async function handleRpc(method, params = {}) {
   switch (method) {
     case "ping":
@@ -72,16 +105,40 @@ async function handleRpc(method, params = {}) {
 
     case "tab_action": {
       const action = String(params.action || "");
+      const target = String(params.target || "").trim();
       const tab = await getActiveTab();
       if (action === "new_tab") {
         const created = await chrome.tabs.create({ active: true });
         return { ok: true, tabId: created.id };
       }
-      if (!tab || tab.id == null) throw new Error("No active tab");
       if (action === "close_tab") {
+        if (target) {
+          const hit = await findMatchingTab(target);
+          if (!hit || hit.id == null) {
+            return { ok: false, error: `Không tìm thấy tab khớp với '${target}'.` };
+          }
+          await chrome.tabs.remove(hit.id);
+          return { ok: true, tabId: hit.id, closedTitle: hit.title || "" };
+        }
+        if (!tab || tab.id == null) throw new Error("No active tab");
         await chrome.tabs.remove(tab.id);
-        return { ok: true };
+        return { ok: true, tabId: tab.id, closedTitle: tab.title || "" };
       }
+      if (action === "switch_tab") {
+        if (!target) {
+          return { ok: false, error: "Thiếu tên tab cần chuyển." };
+        }
+        const hit = await findMatchingTab(target);
+        if (!hit || hit.id == null) {
+          return { ok: false, error: `Không tìm thấy tab khớp với '${target}'.` };
+        }
+        if (hit.windowId != null) {
+          await chrome.windows.update(hit.windowId, { focused: true }).catch(() => {});
+        }
+        await chrome.tabs.update(hit.id, { active: true });
+        return { ok: true, tabId: hit.id, title: hit.title || "" };
+      }
+      if (!tab || tab.id == null) throw new Error("No active tab");
       if (action === "reload") {
         await chrome.tabs.reload(tab.id);
         return { ok: true };

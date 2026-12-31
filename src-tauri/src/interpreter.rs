@@ -1,15 +1,20 @@
+use crate::config::tianji_data_dir;
 use crate::safety::{classify_command, CommandTier};
+use crate::util::truncate_chars_with_ellipsis;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+
+const MAX_PIPE_CAPTURE_BYTES: usize = 256 * 1024;
 
 static BLOCKED_CODE_RX: Lazy<Vec<Regex>> = Lazy::new(|| {
     [
@@ -28,6 +33,8 @@ static BLOCKED_CODE_RX: Lazy<Vec<Regex>> = Lazy::new(|| {
         r"(?i)\bnetsh\s+advfirewall\s+set\b",
         r"(?i)\.ssh(\\|/|$)",
         r"(?i)login data",
+        r"(?i)tianji(\\|/)config\.json",
+        r"(?i)appdata(\\|/)roaming(\\|/)tianji",
         r#"(?i)shutil\.rmtree\(\s*['"][a-zA-Z]:\\\\?['"]"#,
         r#"(?i)fs\.rmSync\(\s*['"][a-zA-Z]:\\\\?['"]"#,
     ]
@@ -36,6 +43,7 @@ static BLOCKED_CODE_RX: Lazy<Vec<Regex>> = Lazy::new(|| {
     .collect()
 });
 
+#[allow(dead_code)]
 static MUTATING_CODE_RX: Lazy<Vec<Regex>> = Lazy::new(|| {
     [
         r"(?i)\b(writefile(sync)?|appendfile(sync)?|unlink(sync)?|rmsync|rmdir(sync)?|mkdir(sync)?|rename(sync)?|copyfile(sync)?|createWriteStream)\b",
@@ -43,6 +51,7 @@ static MUTATING_CODE_RX: Lazy<Vec<Regex>> = Lazy::new(|| {
         r"(?i)\b(new-item|set-content|add-content|out-file|remove-item|move-item|copy-item|rename-item|stop-process|kill|reg\s+add|set-itemproperty|start-process|pip\s+install|npm\s+install|winget|choco)\b",
         r"(?i)\b(del|erase|rd|rmdir|md|mkdir|move|copy|ren|taskkill)\b",
         r"(?i)\b(fetch\s*\(|axios|requests\.(post|put|delete|patch)|invoke-webrequest|invoke-restmethod|urllib|http\.request)\b",
+        r"(?i)\b(subprocess|os\.system|os\.popen|child_process|execsync|spawnsync|ctypes|winreg|socket|http\.client|eval\s*\(|exec\s*\(|__import__|-encodedcommand|-enc\b|\biex\b)\b",
     ]
     .iter()
     .filter_map(|p| Regex::new(p).ok())
@@ -61,6 +70,10 @@ pub struct RunCodeResult {
     pub timed_out: bool,
 }
 
+/// Default-Confirm safety classifier for `run_code`:
+/// - Blocked patterns -> `Blocked`
+/// - PowerShell / CMD -> delegated to strict whitelist `classify_command`
+/// - Python / Node / other languages -> ALWAYS `Confirm` (never auto-run arbitrary scripts)
 pub fn classify_code(language: &str, code: &str) -> CommandTier {
     let trimmed = code.trim();
     if trimmed.is_empty() {
@@ -72,43 +85,169 @@ pub fn classify_code(language: &str, code: &str) -> CommandTier {
         }
     }
     if language.eq_ignore_ascii_case("powershell") || language.eq_ignore_ascii_case("cmd") {
-        if classify_command(trimmed) == CommandTier::Blocked {
-            return CommandTier::Blocked;
-        }
-        if classify_command(trimmed) == CommandTier::Safe {
-            return CommandTier::Safe;
-        }
+        return classify_command(trimmed);
     }
-    if MUTATING_CODE_RX.iter().any(|rx| rx.is_match(trimmed)) {
-        return CommandTier::Confirm;
-    }
-    CommandTier::Safe
+    CommandTier::Confirm
 }
 
-pub fn is_protected_path(raw: &str) -> bool {
-    let lower = raw.replace('/', "\\").to_lowercase();
-    [
+fn expand_windows_env_vars(raw: &str) -> String {
+    let mut s = raw.to_string();
+    for var in ["APPDATA", "LOCALAPPDATA", "USERPROFILE"] {
+        let token = format!("%{var}%");
+        if s.to_ascii_uppercase().contains(&token) {
+            if let Ok(val) = std::env::var(var) {
+                if let Ok(rx) = Regex::new(&format!("(?i){}", regex::escape(&token))) {
+                    s = rx.replace_all(&s, val.as_str()).to_string();
+                }
+            }
+        }
+    }
+    s
+}
+
+fn strip_verbatim_prefix(p: &str) -> &str {
+    p.strip_prefix(r"\\?\").unwrap_or(p)
+}
+
+fn normalize_path_lexical(raw: &str) -> String {
+    let expanded = expand_windows_env_vars(raw.trim());
+    let replaced = expanded.replace('/', "\\");
+    let path = Path::new(&replaced);
+    let mut stack: Vec<String> = Vec::new();
+    let mut prefix_str = String::new();
+
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix_str = strip_verbatim_prefix(&p.as_os_str().to_string_lossy()).to_string();
+            }
+            Component::RootDir => {
+                stack.clear();
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                stack.pop();
+            }
+            Component::Normal(seg) => {
+                stack.push(seg.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    let joined = if !prefix_str.is_empty() {
+        if stack.is_empty() {
+            format!("{prefix_str}\\")
+        } else {
+            format!("{prefix_str}\\{}", stack.join("\\"))
+        }
+    } else if replaced.starts_with('\\') {
+        format!("\\{}", stack.join("\\"))
+    } else {
+        stack.join("\\")
+    };
+
+    joined.trim_end_matches('\\').to_lowercase()
+}
+
+fn canonicalize_if_possible(raw: &str) -> Option<String> {
+    let expanded = expand_windows_env_vars(raw.trim());
+    let p = PathBuf::from(&expanded);
+    if let Ok(canon) = fs::canonicalize(&p) {
+        let s = canon.to_string_lossy().to_string();
+        return Some(
+            strip_verbatim_prefix(&s)
+                .trim_end_matches('\\')
+                .to_lowercase(),
+        );
+    }
+    if let Some(parent) = p.parent() {
+        if let (Ok(canon_parent), Some(fname)) = (fs::canonicalize(parent), p.file_name()) {
+            let full = canon_parent.join(fname);
+            let s = full.to_string_lossy().to_string();
+            return Some(
+                strip_verbatim_prefix(&s)
+                    .trim_end_matches('\\')
+                    .to_lowercase(),
+            );
+        }
+    }
+    None
+}
+
+fn matches_protected_normalized(norm: &str, tianji_dir_norm: &str) -> bool {
+    if !tianji_dir_norm.is_empty()
+        && (norm == tianji_dir_norm || norm.starts_with(&format!("{tianji_dir_norm}\\")))
+    {
+        return true;
+    }
+
+    let check_with_trailing = format!("{norm}\\");
+    const PROTECTED_SEGMENTS: &[&str] = &[
         "\\windows\\",
         "\\system32\\",
         "\\program files\\",
         "\\program files (x86)\\",
         "\\.ssh\\",
-        "\\login data",
-        "\\cookies",
-        "\\web data",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
+        "\\login data\\",
+        "\\cookies\\",
+        "\\web data\\",
+        "\\ntuser.dat\\",
+        "\\sam\\",
+    ];
+    if PROTECTED_SEGMENTS
+        .iter()
+        .any(|seg| check_with_trailing.contains(seg))
+    {
+        return true;
+    }
+
+    // Also guard exact drive-root system folders when specified without backslash
+    const PROTECTED_PREFIXES: &[&str] = &[
+        "c:\\windows",
+        "c:\\program files",
+        "c:\\program files (x86)",
+    ];
+    PROTECTED_PREFIXES
+        .iter()
+        .any(|pref| norm == *pref || norm.starts_with(&format!("{pref}\\")))
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max).collect();
-        out.push_str("\n...[truncated]");
-        out
+pub fn is_protected_path(raw: &str) -> bool {
+    let tianji_dir_raw = tianji_data_dir().to_string_lossy().to_string();
+    let tianji_dir_norm = canonicalize_if_possible(&tianji_dir_raw)
+        .unwrap_or_else(|| normalize_path_lexical(&tianji_dir_raw));
+
+    let lex = normalize_path_lexical(raw);
+    if matches_protected_normalized(&lex, &tianji_dir_norm) {
+        return true;
     }
+    if let Some(canon) = canonicalize_if_possible(raw) {
+        if matches_protected_normalized(&canon, &tianji_dir_norm) {
+            return true;
+        }
+    }
+    false
+}
+
+fn spawn_pipe_drainer<R: Read + Send + 'static>(
+    mut reader: R,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out.len() < MAX_PIPE_CAPTURE_BYTES {
+                        let remain = MAX_PIPE_CAPTURE_BYTES - out.len();
+                        out.extend_from_slice(&buf[..n.min(remain)]);
+                    }
+                }
+            }
+        }
+        out
+    })
 }
 
 pub fn run_code(
@@ -181,15 +320,23 @@ pub fn run_code(
         .spawn()
         .map_err(|e| format!("Không chạy được '{program}': {e}"))?;
 
+    // Drain stdout and stderr concurrently to avoid OS pipe buffer deadlocks (>4 KB output)
+    let stdout_handle = child.stdout.take().map(spawn_pipe_drainer);
+    let stderr_handle = child.stderr.take().map(spawn_pipe_drainer);
+
     let mut timed_out = false;
+    let mut exit_code = None;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => {
+                exit_code = status.code();
+                break;
+            }
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     timed_out = true;
                     let _ = child.kill();
-                    let _ = child.wait();
+                    exit_code = child.wait().ok().and_then(|s| s.code());
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(40));
@@ -198,20 +345,20 @@ pub fn run_code(
         }
     }
 
-    let output = child.wait_with_output().ok();
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
     if let Some(p) = script_path {
         let _ = fs::remove_file(p);
     }
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
-    let (exit_code, stdout, stderr) = match output {
-        Some(out) => (
-            out.status.code(),
-            truncate_chars(String::from_utf8_lossy(&out.stdout).trim(), 6000),
-            truncate_chars(String::from_utf8_lossy(&out.stderr).trim(), 2000),
-        ),
-        None => (None, String::new(), "Failed to capture output".into()),
-    };
+    let stdout = truncate_chars_with_ellipsis(String::from_utf8_lossy(&stdout_bytes).trim(), 6000);
+    let stderr = truncate_chars_with_ellipsis(String::from_utf8_lossy(&stderr_bytes).trim(), 2000);
 
     Ok(RunCodeResult {
         ok: !timed_out && exit_code == Some(0),
@@ -249,7 +396,7 @@ pub fn file_ops(
     if is_protected_path(p_str) {
         return Err("Đường dẫn thuộc vùng hệ thống/bảo mật được bảo vệ.".into());
     }
-    let path = PathBuf::from(p_str);
+    let path = PathBuf::from(expand_windows_env_vars(p_str));
 
     match act.as_str() {
         "read" => {
@@ -257,7 +404,7 @@ pub fn file_ops(
             Ok(serde_json::json!({
                 "path": p_str,
                 "length": txt.len(),
-                "content": truncate_chars(&txt, 8000)
+                "content": truncate_chars_with_ellipsis(&txt, 8000)
             }))
         }
         "write" => {
@@ -308,7 +455,7 @@ pub fn file_ops(
             if is_protected_path(dest) {
                 return Err("Đường dẫn đích được bảo vệ.".into());
             }
-            let dest_p = PathBuf::from(dest);
+            let dest_p = PathBuf::from(expand_windows_env_vars(dest));
             if let Some(parent) = dest_p.parent() {
                 let _ = fs::create_dir_all(parent);
             }
@@ -332,22 +479,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_classify_code_and_run_safe() {
+    fn test_classify_code_security_and_pipe_no_deadlock() {
         assert_eq!(classify_code("powershell", "Get-Date"), CommandTier::Safe);
-        assert_eq!(classify_code("node", "console.log(2 + 3 * 4)"), CommandTier::Safe);
+        // Arbitrary Python/Node scripts MUST require confirmation (Default-Confirm)
+        assert_eq!(
+            classify_code("node", "console.log(2 + 3 * 4)"),
+            CommandTier::Confirm
+        );
+        assert_eq!(
+            classify_code("python", "import subprocess; subprocess.run(['calc'])"),
+            CommandTier::Confirm
+        );
+        assert_eq!(
+            classify_code("python", "import os; os.system('whoami')"),
+            CommandTier::Confirm
+        );
+        assert_eq!(
+            classify_code("node", "const {execSync}=require('child_process'); execSync('dir')"),
+            CommandTier::Confirm
+        );
         assert_eq!(
             classify_code("node", "import fs from 'fs'; fs.writeFileSync('a.txt','hi')"),
             CommandTier::Confirm
         );
+
+        // Blocked dangerous / secret-reading patterns
         assert_eq!(classify_code("powershell", "format C:"), CommandTier::Blocked);
         assert_eq!(
             classify_code("powershell", "Remove-Item -Recurse -Force C:\\Windows\\System32"),
             CommandTier::Blocked
         );
+        assert_eq!(
+            classify_code("python", "open('C:/Users/a/AppData/Roaming/TianJi/config.json').read()"),
+            CommandTier::Blocked
+        );
 
-        let r_node = run_code("node", "console.log('TJ=' + (21 * 2))", None, 10).unwrap();
-        assert!(r_node.ok, "node stderr={}", r_node.stderr);
-        assert_eq!(r_node.stdout, "TJ=42");
+        // Protected paths hardening (missing trailing slash, traversal, TianJi data dir)
+        assert!(is_protected_path(r"C:\Users\admin\.ssh"));
+        assert!(is_protected_path(
+            r"C:\Users\admin\Desktop\..\..\..\Windows\System32\cmd.exe"
+        ));
+        assert!(is_protected_path(
+            &tianji_data_dir().join("config.json").to_string_lossy()
+        ));
+        assert!(!is_protected_path(r"C:\Users\admin\Desktop\report.txt"));
+
+        // Large (>32KB) stdout must NOT deadlock the pipe
+        let r_big = run_code("node", "console.log('A'.repeat(32768))", None, 10).unwrap();
+        assert!(r_big.ok, "big node stderr={}", r_big.stderr);
+        assert!(r_big.stdout.ends_with("\n...[truncated]"));
 
         let r_ps = run_code("powershell", "Write-Output 'Thiên Cơ OK'", None, 10).unwrap();
         assert!(r_ps.ok, "ps stderr={}", r_ps.stderr);

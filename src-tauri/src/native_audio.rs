@@ -1,4 +1,4 @@
-use crate::audio_dsp::{f32_to_pcm16_le, normalize_speech_gentle, SileroVadEngine};
+use crate::audio_dsp::{f32_to_pcm16_le, normalize_speech_gentle, RnnoiseStream, SileroVadSegmenter};
 use crate::config::StoredConfig;
 use crate::db::Database;
 use crate::media_session;
@@ -8,7 +8,6 @@ use base64::Engine;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -17,30 +16,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 const TARGET_RATE: f32 = 16_000.0;
-const RAW_RING_MAX_SAMPLES: usize = 16_000 * 16; // 16s clean continuous ASR buffer @ 16 kHz
-const CLEAN_PRE_ROLL_SAMPLES: usize = 3_200; // 200 ms BEFORE speech onset
-const CLEAN_POST_ROLL_SAMPLES: usize = 1_600; // 100 ms AFTER speech end
-
-/// Sample-accurate speech slicer using Silero VAD's exact `seg.start` & `seg.len` offsets.
-/// Fixes the catastrophic bug where trailing silence pushed into `raw_ring` chopped off speech onset!
-pub(crate) fn slice_exact_speech(
-    raw_ring: &VecDeque<f32>,
-    total_samples: usize,
-    seg_start: usize,
-    seg_len: usize,
-    pre_roll: usize,
-    post_roll: usize,
-) -> Vec<f32> {
-    let ring_base = total_samples.saturating_sub(raw_ring.len());
-    let abs_start = seg_start.saturating_sub(pre_roll).max(ring_base);
-    let abs_end = seg_start.saturating_add(seg_len).saturating_add(post_roll).min(total_samples);
-    if abs_end <= abs_start {
-        return Vec::new();
-    }
-    let rel_start = abs_start - ring_base;
-    let count = (abs_end - abs_start).min(raw_ring.len().saturating_sub(rel_start));
-    raw_ring.iter().skip(rel_start).take(count).copied().collect()
-}
+pub const RNNOISE_16K_BLOCK: usize = 160; // RNNOISE_FRAME_SIZE (480 @ 48kHz) / 3 = 160 @ 16kHz (10ms)
 
 /// Clean downsampler to 16 kHz.
 /// Uses exact 3:1 FIR Hann `[0.25, 0.5, 0.25]` decimation for 48 kHz (zero jitter),
@@ -200,6 +176,7 @@ struct RunningSession {
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     stream_thread: Option<JoinHandle<()>>,
+    media_poll_thread: Option<JoinHandle<()>>,
 }
 
 pub struct NativeAudioController {
@@ -269,6 +246,9 @@ impl NativeAudioController {
                 if let Some(st) = s.stream_thread.take() {
                     let _ = st.join();
                 }
+                if let Some(mp) = s.media_poll_thread.take() {
+                    let _ = mp.join();
+                }
             }
         }
         if let Ok(mut g) = self.ctrl.lock() {
@@ -286,7 +266,6 @@ impl NativeAudioController {
         stt: Arc<SttManager>,
         db: Arc<Database>,
     ) -> Result<(), String> {
-        // Restart only if device changed or not yet running
         let same_device = self
             .ctrl
             .lock()
@@ -310,9 +289,9 @@ impl NativeAudioController {
         }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel::<Vec<f32>>();
+        // Bounded channel ensures WASAPI audio callback never blocks or grows unboundedly
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(64);
 
-        // Capture thread owns the cpal::Stream (!Send on some platforms)
         let stop_cap = stop_flag.clone();
         let dev_pref = device_name.to_string();
         let (rate_tx, rate_rx) = mpsc::channel::<Result<u32, String>>();
@@ -355,7 +334,7 @@ impl NativeAudioController {
                             let s: f32 = frame.iter().copied().sum::<f32>() / frame.len() as f32;
                             mono.push(s);
                         }
-                        let _ = tx_cb.send(mono);
+                        let _ = tx_cb.try_send(mono);
                     },
                     err_fn,
                     None,
@@ -365,10 +344,11 @@ impl NativeAudioController {
                     move |data: &[i16], _| {
                         let mut mono = Vec::with_capacity(data.len() / channels.max(1));
                         for frame in data.chunks(channels.max(1)) {
-                            let s: f32 = frame.iter().map(|&v| v as f32 / 32768.0).sum::<f32>() / frame.len() as f32;
+                            let s: f32 = frame.iter().map(|&v| v as f32 / 32768.0).sum::<f32>()
+                                / frame.len() as f32;
                             mono.push(s);
                         }
-                        let _ = tx_cb.send(mono);
+                        let _ = tx_cb.try_send(mono);
                     },
                     err_fn,
                     None,
@@ -378,10 +358,14 @@ impl NativeAudioController {
                     move |data: &[u16], _| {
                         let mut mono = Vec::with_capacity(data.len() / channels.max(1));
                         for frame in data.chunks(channels.max(1)) {
-                            let s: f32 = frame.iter().map(|&v| (v as f32 - 32768.0) / 32768.0).sum::<f32>() / frame.len() as f32;
+                            let s: f32 = frame
+                                .iter()
+                                .map(|&v| (v as f32 - 32768.0) / 32768.0)
+                                .sum::<f32>()
+                                / frame.len() as f32;
                             mono.push(s);
                         }
-                        let _ = tx_cb.send(mono);
+                        let _ = tx_cb.try_send(mono);
                     },
                     err_fn,
                     None,
@@ -413,9 +397,26 @@ impl NativeAudioController {
             .recv_timeout(Duration::from_secs(4))
             .map_err(|_| "Khởi tạo WASAPI timeout.".to_string())??;
 
-        // Dedicated zero-drop DSP + RNNoise + Silero VAD v5 worker thread
+        // Offload blocking WinRT GSMTC polling to its own lightweight thread
+        let media_playing = Arc::new(AtomicBool::new(false));
+        let stop_mp = stop_flag.clone();
+        let mp_flag = media_playing.clone();
+        let media_poll_thread = std::thread::spawn(move || {
+            while !stop_mp.load(Ordering::SeqCst) {
+                mp_flag.store(media_session::is_media_playing(), Ordering::Relaxed);
+                for _ in 0..12 {
+                    if stop_mp.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+
+        // Dedicated zero-drop DSP + RNNoise + pure-Rust Silero VAD worker thread
         let stop_w = stop_flag.clone();
         let ctrl_w = self.ctrl.clone();
+        let media_w = media_playing.clone();
         let worker = std::thread::spawn(move || {
             let mut hp = Biquad::high_pass(capture_rate as f32, 80.0, 0.7071);
             let lp_cutoff = 7_400.0f32.min(capture_rate as f32 * 0.45);
@@ -424,15 +425,13 @@ impl NativeAudioController {
             let mut prev_sample = 0.0f32;
             let mut dec_buf: Vec<f32> = Vec::with_capacity(4800);
 
-            let mut vad_mode = "wake".to_string();
-            let mut vad = SileroVadEngine::load(&vad_mode).ok();
-            // Continuous clean ASR ring buffer (NEVER distorted by RNNoise, NEVER chopped!)
-            let mut raw_ring: VecDeque<f32> = VecDeque::with_capacity(RAW_RING_MAX_SAMPLES + 1024);
-            let mut vad_total_samples: usize = 0;
+            let mut rnnoise = RnnoiseStream::new();
+            let mut vad_mode = String::from("wake");
+            let mut vad = SileroVadSegmenter::load(&vad_mode).ok();
+            let mut last_vad_retry = Instant::now();
+            let mut pending_16k: Vec<f32> = Vec::with_capacity(2048);
             let mut ptt_buf: Vec<f32> = Vec::new();
             let mut last_amp_emit = Instant::now();
-            let mut last_media_check = Instant::now() - Duration::from_secs(5);
-            let mut media_playing_cached = false;
             let stt_busy = Arc::new(AtomicBool::new(false));
             let mut last_mode = String::from("wake");
 
@@ -441,16 +440,20 @@ impl NativeAudioController {
                     continue;
                 };
 
-                // Check current state
-                let (mode, _neural_filter, muted_by_tts, flush_ptt) = {
+                let (mode, neural_filter, muted_by_tts, flush_ptt) = {
                     if let Ok(mut g) = ctrl_w.lock() {
                         let tail_active = g
                             .tts_ended_at
-                            .map(|t| t.elapsed() < Duration::from_millis(240))
+                            .map(|t| t.elapsed() < Duration::from_millis(500))
                             .unwrap_or(false);
                         let flush = g.flush_ptt;
                         g.flush_ptt = false;
-                        (g.mode.clone(), g.neural_filter, g.tts_speaking || tail_active, flush)
+                        (
+                            g.mode.clone(),
+                            g.neural_filter,
+                            g.tts_speaking || tail_active,
+                            flush,
+                        )
                     } else {
                         ("off".into(), true, false, false)
                     }
@@ -469,37 +472,39 @@ impl NativeAudioController {
                     );
                 }
 
-                // Periodically refresh Windows media playback state (every 1.2s)
-                if last_media_check.elapsed() >= Duration::from_millis(1200) {
-                    media_playing_cached = media_session::is_media_playing();
-                    last_media_check = Instant::now();
-                }
-
                 if mode == "off" || muted_by_tts {
                     if let Some(ref mut v) = vad {
                         v.clear();
                     }
-                    raw_ring.clear();
+                    rnnoise.reset();
+                    pending_16k.clear();
                     dec_buf.clear();
-                    vad_total_samples = 0;
                     continue;
                 }
 
                 if mode != last_mode {
                     last_mode = mode.clone();
+                    pending_16k.clear();
                     let target_vad_mode = if mode == "command" { "command" } else { "wake" };
                     if target_vad_mode != vad_mode {
                         vad_mode = target_vad_mode.to_string();
-                        vad = SileroVadEngine::load(&vad_mode).ok();
+                        if let Some(ref mut v) = vad {
+                            v.set_mode(&vad_mode);
+                        } else {
+                            vad = SileroVadSegmenter::load(&vad_mode).ok();
+                        }
                     } else if let Some(ref mut v) = vad {
                         v.clear();
                     }
-                    raw_ring.clear();
-                    dec_buf.clear();
-                    vad_total_samples = 0;
                 }
 
-                // 1. Clean downsample to 16 kHz (exact 3:1 FIR Hann for 48 kHz!)
+                // Periodically retry loading Silero VAD if user installs TinyASR while app is running
+                if vad.is_none() && last_vad_retry.elapsed() >= Duration::from_secs(3) {
+                    last_vad_retry = Instant::now();
+                    vad = SileroVadSegmenter::load(&vad_mode).ok();
+                }
+
+                // 1. Clean downsample to 16 kHz (exact 3:1 FIR Hann for 48 kHz)
                 let raw_16k = downsample_to_16k(
                     &raw_chunk,
                     capture_rate,
@@ -513,40 +518,14 @@ impl NativeAudioController {
                     continue;
                 }
 
-                // Always append untouched clean waveform to continuous ring buffer for ASR
-                for &x in &raw_16k {
-                    if raw_ring.len() >= RAW_RING_MAX_SAMPLES {
-                        raw_ring.pop_front();
-                    }
-                    raw_ring.push_back(x);
-                }
-                vad_total_samples += raw_16k.len();
-
-                // 2. Smooth USB-Mic AGC pre-amp ONLY for Silero VAD gating!
-                //    Quiet USB mics get boosted up to 5× so desk-distance speech ALWAYS triggers Silero VAD v5;
-                //    pure silence stays silent; ASR still receives the untouched clean raw_16k waveform!
-                let chunk_rms = {
-                    let sq: f64 = raw_16k.iter().map(|&x| (x as f64) * (x as f64)).sum();
-                    (sq / raw_16k.len() as f64).sqrt() as f32
-                };
-                let vad_gain = if chunk_rms > 0.0012 && chunk_rms < 0.06 {
-                    (0.06 / chunk_rms).min(5.0)
-                } else {
-                    1.0
-                };
-                let vad_input: Vec<f32> = if vad_gain > 1.05 {
-                    raw_16k.iter().map(|&x| (x * vad_gain).clamp(-1.0, 1.0)).collect()
-                } else {
-                    raw_16k.clone()
-                };
-
-                // 3. Emit amplitude at ~15 Hz for 3D Armillary Orb / Avatar
+                // 2. Emit amplitude at ~15 Hz for 3D Armillary Orb / Avatar
                 if last_amp_emit.elapsed() >= Duration::from_millis(65) {
-                    let _ = app.emit("audio:amplitude", (chunk_rms * vad_gain * 7.5).min(1.0));
+                    let sq: f64 = raw_16k.iter().map(|&x| (x as f64) * (x as f64)).sum();
+                    let rms = (sq / raw_16k.len() as f64).sqrt() as f32;
+                    let _ = app.emit("audio:amplitude", (rms * 9.0).min(1.0));
                     last_amp_emit = Instant::now();
                 }
 
-                // Push-to-Talk uses clean raw_16k directly, bypassing VAD & music guard
                 if mode == "ptt" {
                     ptt_buf.extend_from_slice(&raw_16k);
                     if ptt_buf.len() > 16_000 * 14 {
@@ -564,36 +543,47 @@ impl NativeAudioController {
                     continue;
                 }
 
-                // 4. Silero VAD v5 segmentation with EXACT sample offset slicing from raw_ring!
+                // 3. Accumulate 16 kHz audio into exact 160-sample (10ms) blocks so RNNoise output
+                //    and clean raw audio stay strictly 1:1 sample-locked with zero phase drift.
+                pending_16k.extend_from_slice(&raw_16k);
+                let usable = (pending_16k.len() / RNNOISE_16K_BLOCK) * RNNOISE_16K_BLOCK;
+                if usable == 0 {
+                    continue;
+                }
+                let aligned_raw: Vec<f32> = pending_16k.drain(..usable).collect();
+
+                let vad_input = if neural_filter {
+                    let (denoised, _vad_prob) = rnnoise.process_16k(&aligned_raw);
+                    if denoised.len() == aligned_raw.len() {
+                        denoised
+                    } else {
+                        aligned_raw.clone()
+                    }
+                } else {
+                    aligned_raw.clone()
+                };
+
+                // 4. Silero VAD segmentation on denoised stream, slicing exact paired clean audio
                 let Some(ref mut vad_eng) = vad else {
                     continue;
                 };
-                let (_in_speech, maybe_seg) = vad_eng.push(&vad_input);
+                let (_in_speech, completed_list) = vad_eng.push_paired(&vad_input, &aligned_raw);
 
-                if let Some(seg) = maybe_seg {
-                    let exact_slice = slice_exact_speech(
-                        &raw_ring,
-                        vad_total_samples,
-                        seg.start,
-                        seg.len,
-                        CLEAN_PRE_ROLL_SAMPLES,
-                        CLEAN_POST_ROLL_SAMPLES,
-                    );
-                    let clean_slice = if exact_slice.len() >= 2_400 {
-                        exact_slice
-                    } else {
-                        seg.samples
-                    };
+                let media_active = media_w.load(Ordering::Relaxed);
+                let min_len = if mode == "command" {
+                    if media_active { 7_200 } else { 5_600 }
+                } else {
+                    4_200
+                };
+                let min_rms = if media_active { 0.032 } else { 0.014 };
 
-                    // Anti-loopback guard: when speakers are playing YouTube/music, reject weak bleed
-                    let seg_rms = {
-                        let sq: f64 = clean_slice.iter().map(|&x| (x as f64) * (x as f64)).sum();
-                        (sq / clean_slice.len().max(1) as f64).sqrt() as f32
-                    };
-                    let min_len = if mode == "command" { 4_000 } else { 3_000 };
-                    let min_rms = if media_playing_cached { 0.014 } else { 0.0035 };
-
-                    if seg.len >= min_len && seg_rms >= min_rms && !stt_busy.load(Ordering::SeqCst) {
+                for clean_slice in completed_list {
+                    let sq: f64 = clean_slice.iter().map(|&x| (x as f64) * (x as f64)).sum();
+                    let seg_rms = (sq / clean_slice.len().max(1) as f64).sqrt() as f32;
+                    if clean_slice.len() >= min_len
+                        && seg_rms >= min_rms
+                        && !stt_busy.load(Ordering::SeqCst)
+                    {
                         dispatch_stt(
                             app.clone(),
                             mode.clone(),
@@ -613,6 +603,7 @@ impl NativeAudioController {
                 stop_flag,
                 worker: Some(worker),
                 stream_thread: Some(stream_thread),
+                media_poll_thread: Some(media_poll_thread),
             });
         }
         Ok(())
@@ -668,29 +659,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_slice_exact_speech_preserves_onset_after_trailing_silence() {
-        // 0.5s silence (0.0) + 0.8s speech (0.5) + 0.65s trailing silence (0.0)
-        let mut ring = VecDeque::new();
-        for _ in 0..8_000 {
-            ring.push_back(0.0);
-        }
-        for _ in 0..12_800 {
-            ring.push_back(0.5);
-        }
-        for _ in 0..10_400 {
-            ring.push_back(0.0);
-        }
-        let total = ring.len(); // 31_200
-        let sliced = slice_exact_speech(&ring, total, 8_000, 12_800, 3_200, 1_600);
-        assert_eq!(sliced.len(), 3_200 + 12_800 + 1_600);
-        // Verify pre-roll silence, FULL speech onset & end, and short post-roll are intact!
-        assert_eq!(sliced[3_199], 0.0);
-        assert_eq!(sliced[3_200], 0.5);
-        assert_eq!(sliced[3_200 + 12_799], 0.5);
-        assert_eq!(sliced[3_200 + 12_800], 0.0);
-    }
-
-    #[test]
     fn test_downsample_48k_to_16k_exact_ratio() {
         let mut hp = Biquad::high_pass(48_000.0, 80.0, 0.7071);
         let mut lp = Biquad::low_pass(48_000.0, 7_400.0, 0.7071);
@@ -700,7 +668,15 @@ mod tests {
         let input: Vec<f32> = (0..480)
             .map(|i| (2.0 * PI * 440.0 * i as f32 / 48_000.0).sin() * 0.4)
             .collect();
-        let out = downsample_to_16k(&input, 48_000, &mut hp, &mut lp, &mut frac, &mut prev, &mut dec_buf);
+        let out = downsample_to_16k(
+            &input,
+            48_000,
+            &mut hp,
+            &mut lp,
+            &mut frac,
+            &mut prev,
+            &mut dec_buf,
+        );
         assert_eq!(out.len(), 160);
         assert!(out.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
     }

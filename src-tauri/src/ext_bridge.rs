@@ -1,3 +1,4 @@
+use crate::util::http_client;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -7,11 +8,20 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::accept_async;
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::Message;
 
 pub const EXT_WS_ADDR: &str = "127.0.0.1:18179";
 pub const CDP_ORIGIN: &str = "http://127.0.0.1:9222";
+
+/// Rejects arbitrary web pages from connecting to ws://127.0.0.1:18179 (CSWSH guard).
+/// Only browser extensions (`chrome-extension://` for Chrome/Edge/Brave or `extension://` for Edge/Safari) are allowed.
+pub fn is_allowed_extension_origin(origin: &str) -> bool {
+    let norm = origin.trim().to_ascii_lowercase();
+    norm.starts_with("chrome-extension://") || norm.starts_with("extension://")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserBackend {
@@ -20,6 +30,7 @@ pub enum BrowserBackend {
 }
 
 struct BridgeInner {
+    active_conn_id: u64,
     tx: Option<mpsc::UnboundedSender<String>>,
     pending: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
 }
@@ -27,6 +38,7 @@ struct BridgeInner {
 pub struct ExtensionBridge {
     inner: Mutex<BridgeInner>,
     next_id: AtomicU64,
+    next_conn_id: AtomicU64,
 }
 
 impl Default for ExtensionBridge {
@@ -39,10 +51,12 @@ impl ExtensionBridge {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(BridgeInner {
+                active_conn_id: 0,
                 tx: None,
                 pending: HashMap::new(),
             }),
             next_id: AtomicU64::new(1),
+            next_conn_id: AtomicU64::new(1),
         }
     }
 
@@ -64,12 +78,29 @@ impl ExtensionBridge {
             };
             let bridge = self.clone();
             tokio::spawn(async move {
-                let Ok(ws) = accept_async(stream).await else {
+                let ws_res = accept_hdr_async(stream, |req: &Request, resp: Response| {
+                    let origin = req
+                        .headers()
+                        .get("origin")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if !is_allowed_extension_origin(origin) {
+                        eprintln!("[TianJi ExtBridge] Rejected unauthorized WebSocket Origin: {origin:?}");
+                        let mut err = ErrorResponse::new(Some("Forbidden WebSocket Origin".into()));
+                        *err.status_mut() = StatusCode::FORBIDDEN;
+                        return Err(err);
+                    }
+                    Ok(resp)
+                })
+                .await;
+                let Ok(ws) = ws_res else {
                     return;
                 };
                 let (mut ws_write, mut ws_read) = ws.split();
                 let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+                let my_conn_id = bridge.next_conn_id.fetch_add(1, Ordering::Relaxed);
                 if let Ok(mut g) = bridge.inner.lock() {
+                    g.active_conn_id = my_conn_id;
                     g.tx = Some(tx);
                 }
 
@@ -112,9 +143,11 @@ impl ExtensionBridge {
 
                 writer.abort();
                 if let Ok(mut g) = bridge.inner.lock() {
-                    g.tx = None;
-                    for (_, waiter) in g.pending.drain() {
-                        let _ = waiter.send(Err("Browser extension disconnected".into()));
+                    if g.active_conn_id == my_conn_id {
+                        g.tx = None;
+                        for (_, waiter) in g.pending.drain() {
+                            let _ = waiter.send(Err("Browser extension disconnected".into()));
+                        }
                     }
                 }
             });
@@ -182,12 +215,9 @@ pub async fn ensure_browser_ready(ext: &ExtensionBridge, allow_launch: bool) -> 
 }
 
 async fn cdp_fetch_targets() -> Result<Vec<Value>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let resp = client
+    let resp = http_client()
         .get(format!("{CDP_ORIGIN}/json/list"))
+        .timeout(Duration::from_secs(2))
         .send()
         .await
         .map_err(|_| "CDP chưa mở (cổng 9222)".to_string())?;
@@ -288,13 +318,10 @@ pub async fn cdp_navigate(url: &str, new_tab: bool) -> Result<Value, String> {
         format!("https://{url}")
     };
     if new_tab {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(4))
-            .build()
-            .map_err(|e| e.to_string())?;
         let enc = urlencoding::encode(&full);
-        let resp = client
+        let resp = http_client()
             .put(format!("{CDP_ORIGIN}/json/new?{enc}"))
+            .timeout(Duration::from_secs(4))
             .send()
             .await
             .map_err(|e| format!("CDP new tab failed: {e}"))?;
@@ -477,4 +504,19 @@ pub fn open_extension_folder() -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("Không mở được Explorer: {e}"))?;
     Ok(found.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extension_origin_allowlist() {
+        assert!(is_allowed_extension_origin("chrome-extension://abcdefghijklmnop"));
+        assert!(is_allowed_extension_origin("extension://edge-ext-id-1234"));
+        assert!(!is_allowed_extension_origin("https://evil.example.com"));
+        assert!(!is_allowed_extension_origin("http://localhost:3000"));
+        assert!(!is_allowed_extension_origin("null"));
+        assert!(!is_allowed_extension_origin(""));
+    }
 }

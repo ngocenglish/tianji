@@ -6,7 +6,9 @@ export const KNOWN_ZH_VI_MAP: Record<string, string> = {
   "天机已遵命完成。": "Thiên Cơ đã phụng mệnh hoàn tất.",
   "天机已遵命完成": "Thiên Cơ đã phụng mệnh hoàn tất.",
   "谨遵主命。": "Kính tuân mệnh chủ nhân.",
-  "天机在此。": "Thiên Cơ có mặt."
+  "天机在此。": "Thiên Cơ có mặt.",
+  "我在。": "Có tôi.",
+  "我在": "Có tôi."
 };
 
 export function hasCjkCharacters(text: string): boolean {
@@ -26,7 +28,7 @@ export function splitZhAndVi(raw: string): {
   spokenZh: string;
   viSubtitle?: string;
 } {
-  const trimmed = raw.trim();
+  const trimmed = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
   if (!trimmed) {
     return { spokenZh: "" };
   }
