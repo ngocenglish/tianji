@@ -8,6 +8,24 @@ pub fn all_tool_definitions() -> Vec<Value> {
             "parameters": { "type": "object", "properties": {} }
         }),
         json!({
+            "name": "system_power",
+            "description": "Điều khiển nguồn & phiên làm việc Windows: lock (khóa màn hình), sleep (ngủ), hibernate (ngủ đông), shutdown (tắt máy, có thể hẹn delay_seconds), restart (khởi động lại), sign_out (đăng xuất), cancel_shutdown (hủy hẹn giờ tắt máy). Các lệnh tắt/khởi động lại luôn yêu cầu Ấn Thẩm Duyệt xác nhận.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["lock", "sleep", "hibernate", "shutdown", "restart", "sign_out", "cancel_shutdown"]
+                    },
+                    "delay_seconds": {
+                        "type": "number",
+                        "description": "Số giây chờ trước khi tắt/khởi động lại (0..86400, mặc định 15)"
+                    }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
             "name": "open_application",
             "description": "Mở ứng dụng hoặc game đã cài trên Windows (Chrome, Edge, VS Code, Notepad, League of Legends, Spotify, Discord, Zalo, Explorer, Settings...).",
             "parameters": {
@@ -417,6 +435,7 @@ pub fn core_tool_definitions() -> Vec<Value> {
         "mouse_action",
         "keyboard_action",
         "wait_ms",
+        "system_power",
         "remember_fact",
     ];
     all_tool_definitions()
@@ -516,9 +535,9 @@ mod tests {
         assert!(!is_compact_model("gpt-4o"));
         assert!(!is_compact_model("claude-sonnet-4-5"));
 
-        assert_eq!(core_tool_definitions().len(), 25);
-        assert_eq!(tool_definitions_for_model("qwen2.5:3b").len(), 25);
-        assert!(tool_definitions_for_model("gpt-4o").len() >= 28);
+        assert_eq!(core_tool_definitions().len(), 26);
+        assert_eq!(tool_definitions_for_model("qwen2.5:3b").len(), 26);
+        assert!(tool_definitions_for_model("gpt-4o").len() >= 29);
 
         let a_tools = to_anthropic_tools("claude-sonnet-4-5");
         assert!(!a_tools.is_empty());

@@ -1046,3 +1046,143 @@ pub fn open_application(raw_name: &str, args: &str) -> Result<String, String> {
     }
     Err(format!("Không tìm thấy ứng dụng '{raw_name}'."))
 }
+
+pub fn system_power(action: &str, delay_seconds: Option<u32>) -> Result<serde_json::Value, String> {
+    #[cfg(windows)]
+    {
+        let act = action.trim().to_lowercase();
+        let hidden_run = |exe: &str, args: &[&str]| -> Result<std::process::Output, String> {
+            let mut cmd = Command::new(exe);
+            cmd.args(args);
+            cmd.creation_flags(0x0800_0000);
+            cmd.output().map_err(|e| format!("Không chạy được {exe}: {e}"))
+        };
+        match act.as_str() {
+            "lock" => {
+                let out = hidden_run("rundll32.exe", &["user32.dll,LockWorkStation"])?;
+                if !out.status.success() {
+                    return Err("Không thể khóa màn hình Windows.".into());
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "lock",
+                    "message": "Đã khóa màn hình Windows."
+                }))
+            }
+            "sleep" => {
+                let ps = "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState([System.Windows.Forms.PowerState]::Suspend, $false, $false)";
+                let out = hidden_run("powershell.exe", &["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(if err.is_empty() {
+                        "Không thể đưa máy vào chế độ ngủ.".into()
+                    } else {
+                        err
+                    });
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "sleep",
+                    "message": "Đã đưa máy vào chế độ ngủ (Sleep)."
+                }))
+            }
+            "hibernate" => {
+                let out = hidden_run("shutdown.exe", &["/h"])?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(if err.is_empty() {
+                        "Không thể đưa máy vào chế độ ngủ đông (có thể máy chưa bật Hibernate).".into()
+                    } else {
+                        err
+                    });
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "hibernate",
+                    "message": "Đã đưa máy vào chế độ ngủ đông (Hibernate)."
+                }))
+            }
+            "shutdown" => {
+                let delay = delay_seconds.unwrap_or(15).min(86_400);
+                let t_str = delay.to_string();
+                let out = hidden_run("shutdown.exe", &["/s", "/t", &t_str])?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(if err.is_empty() {
+                        "Không thể lên lịch tắt máy.".into()
+                    } else {
+                        err
+                    });
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "shutdown",
+                    "delaySeconds": delay,
+                    "message": format!("Đã lên lịch tắt máy sau {delay} giây.")
+                }))
+            }
+            "restart" => {
+                let delay = delay_seconds.unwrap_or(15).min(86_400);
+                let t_str = delay.to_string();
+                let out = hidden_run("shutdown.exe", &["/r", "/t", &t_str])?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(if err.is_empty() {
+                        "Không thể lên lịch khởi động lại máy.".into()
+                    } else {
+                        err
+                    });
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "restart",
+                    "delaySeconds": delay,
+                    "message": format!("Đã lên lịch khởi động lại máy sau {delay} giây.")
+                }))
+            }
+            "sign_out" | "logoff" => {
+                let out = hidden_run("shutdown.exe", &["/l"])?;
+                if !out.status.success() {
+                    return Err("Không thể đăng xuất Windows.".into());
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "sign_out",
+                    "message": "Đã gửi lệnh đăng xuất Windows."
+                }))
+            }
+            "cancel_shutdown" => {
+                let out = hidden_run("shutdown.exe", &["/a"])?;
+                let code = out.status.code().unwrap_or(-1);
+                if out.status.success() {
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "action": "cancel_shutdown",
+                        "hadPending": true,
+                        "message": "Đã hủy lịch tắt máy / khởi động lại."
+                    }))
+                } else if code == 1116 {
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "action": "cancel_shutdown",
+                        "hadPending": false,
+                        "message": "Hiện không có lịch tắt máy nào đang chờ."
+                    }))
+                } else {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    Err(if err.is_empty() {
+                        format!("Không thể hủy lịch tắt máy (mã lỗi {code}).")
+                    } else {
+                        err
+                    })
+                }
+            }
+            _ => Err(format!("Lệnh nguồn hệ thống không hợp lệ: {action}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (action, delay_seconds);
+        Err("Windows only".into())
+    }
+}

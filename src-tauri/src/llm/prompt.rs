@@ -16,7 +16,7 @@ static EMOTION_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)^\s*\[emotion:\s*([a-z]+)\s*\]\s*").unwrap());
 static ACTION_RX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"\b(mo|bat|chay|khoi dong|play|open|launch|start|tim|kiem|search|phat|nghe|xem|nhac|bai hat|youtube|next|chuyen bai|bai tiep|bai sau|bai truoc|prev|tam dung|dung lai|pause|resume|phat tiep|tua|seek|toan man hinh|fullscreen|am luong|volume|mute|tat tieng|bat tieng|chup man hinh|nhin man hinh|screenshot|bam|click|nhan|go|nhap|type|cuon|scroll|tab|dong tab|mo tab|tai lai|reload|quay lai|tien toi|cua so|thu nho|phong to|dong lai|close|minimize|maximize|clipboard|copy|dan|paste|tim file|ghi nho|nho giup|thoi quen|routine|che do|viet code|chay script|tao file|doc file|xoa file|sua file|ghi file|don thu muc|sap xep|vao web|truy cap|kiem tra|tai ve|thong ke|chuyen doi|thu muc)\b",
+        r"\b(mo|bat|chay|khoi dong|khoi dong lai|play|open|launch|start|tim|kiem|search|phat|nghe|xem|nhac|bai hat|youtube|next|chuyen bai|bai tiep|bai sau|bai truoc|prev|tam dung|dung lai|pause|resume|phat tiep|tua|seek|toan man hinh|fullscreen|am luong|volume|mute|tat tieng|bat tieng|tat may|shutdown|restart|khoa man hinh|khoa may|ngu dong|cho may ngu|sleep|hibernate|dang xuat|huy tat may|chup man hinh|nhin man hinh|screenshot|bam|click|nhan|go|nhap|type|cuon|scroll|tab|dong tab|mo tab|tai lai|reload|quay lai|tien toi|cua so|thu nho|phong to|dong lai|close|minimize|maximize|clipboard|copy|dan|paste|tim file|ghi nho|nho giup|thoi quen|routine|che do|viet code|chay script|tao file|doc file|xoa file|sua file|ghi file|don thu muc|sap xep|vao web|truy cap|kiem tra|tai ve|thong ke|chuyen doi|thu muc)\b",
     )
     .unwrap()
 });
@@ -227,7 +227,7 @@ pub fn build_system_prompt(
         - GUI desktop (OBSERVE → ACT → VERIFY theo agent-desktop): ưu tiên `desktop_snapshot(target_window=...)` (0 tốn token ảnh!) hoặc bảng `[ACTIVE WINDOW & SET-OF-MARK UIA ELEMENTS]` đã đính kèm, rồi gọi `click_element(ref_id=\"@s1:e4\")` / `type_into_element(ref_id=..., clear_first=true, press_enter=true)` (mặc định thực thi nền không cướp chuột; gặp `STALE_REF` thì gọi lại `desktop_snapshot`).\n\
         - Nút icon không chữ / Canvas / Game / App không lộ UIA: gọi `visual_click(target_description=...)` hoặc `visual_type(target_description=..., text=...)` (Cloud Grounder).\n\
         - Kiểm chứng kết quả: sau mỗi click/type, xem `screenChanged` và `activeWindow`; dùng `wait_ms` nếu ứng dụng đang nạp.\n\
-        - Âm lượng -> set_volume | Cửa sổ -> manage_window | Ghi nhớ -> remember_fact / recall_memory / save_routine / run_routine\n\
+        - Âm lượng -> set_volume | Cửa sổ -> manage_window | Nguồn hệ thống (khóa máy/ngủ/ngủ đông/tắt máy/khởi động lại/hẹn giờ/hủy tắt máy) -> system_power | Ghi nhớ -> remember_fact / recall_memory / save_routine / run_routine\n\
         - {ext_note}\n\
         - Tùy chọn cảm xúc: có thể mở đầu câu trả lời cuối bằng [emotion:gentle] / [emotion:happy] / [emotion:focused] / [emotion:curious] / [emotion:proud] để nhân vật ảo biểu cảm tương ứng.\n\n\
         {persona}\n\n\

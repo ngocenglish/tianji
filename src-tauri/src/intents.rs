@@ -11,6 +11,40 @@ use tauri::AppHandle;
 
 static VOLUME_PCT_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\b(?:dat\s+)?am\s+luong\s+(?:len\s+|xuong\s+|o\s+|la\s+)?(\d{1,3})\b").unwrap());
+static POWER_HOURS_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\b(\d+)\s*(?:gio|tieng|h|hour|hours)\b").unwrap());
+static POWER_MINS_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\b(\d+)\s*(?:phut|p|min|mins|minute|minutes)\b").unwrap());
+static POWER_SECS_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\b(\d+)\s*(?:giay|s|sec|secs|second|seconds)\b").unwrap());
+
+fn parse_power_delay_seconds(norm: &str) -> Option<u32> {
+    let mut total: u64 = 0;
+    let mut matched = false;
+    if let Some(c) = POWER_HOURS_RX.captures(norm) {
+        if let Ok(n) = c[1].parse::<u64>() {
+            total = total.saturating_add(n.saturating_mul(3600));
+            matched = true;
+        }
+    }
+    if let Some(c) = POWER_MINS_RX.captures(norm) {
+        if let Ok(n) = c[1].parse::<u64>() {
+            total = total.saturating_add(n.saturating_mul(60));
+            matched = true;
+        }
+    }
+    if let Some(c) = POWER_SECS_RX.captures(norm) {
+        if let Ok(n) = c[1].parse::<u64>() {
+            total = total.saturating_add(n);
+            matched = true;
+        }
+    }
+    if matched {
+        Some(total.min(86_400) as u32)
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FastIntent {
@@ -48,6 +82,10 @@ pub enum FastIntent {
     },
     MouseScroll {
         delta: i32,
+    },
+    SystemPower {
+        action: String,
+        delay_seconds: Option<u32>,
     },
     SystemInfo,
     ShowDesktop,
@@ -391,6 +429,78 @@ pub fn parse_fast_intent(raw_text: &str) -> Option<FastIntent> {
         return Some(FastIntent::OpenUrl {
             url: url.into(),
             label: label.into(),
+        });
+    }
+
+    // 5c. System Power (lock, sleep, hibernate, shutdown, restart, sign_out, cancel_shutdown)
+    if norm.contains("huy tat may")
+        || norm.contains("huy hen gio tat may")
+        || norm.contains("huy lich tat may")
+        || norm.contains("khong tat may nua")
+        || norm.contains("huy khoi dong lai")
+        || norm == "cancel shutdown"
+    {
+        return Some(FastIntent::SystemPower {
+            action: "cancel_shutdown".into(),
+            delay_seconds: None,
+        });
+    }
+    if matches!(
+        norm.as_str(),
+        "khoa man hinh" | "khoa may" | "khoa may tinh" | "lock screen" | "lock pc" | "lock"
+    ) {
+        return Some(FastIntent::SystemPower {
+            action: "lock".into(),
+            delay_seconds: None,
+        });
+    }
+    if matches!(
+        norm.as_str(),
+        "ngu dong" | "che do ngu dong" | "bat ngu dong" | "dua may ve ngu dong" | "hibernate"
+    ) {
+        return Some(FastIntent::SystemPower {
+            action: "hibernate".into(),
+            delay_seconds: None,
+        });
+    }
+    if matches!(
+        norm.as_str(),
+        "cho may ngu"
+            | "che do ngu"
+            | "dua may ve che do ngu"
+            | "tat man hinh ngu"
+            | "sleep"
+    ) {
+        return Some(FastIntent::SystemPower {
+            action: "sleep".into(),
+            delay_seconds: None,
+        });
+    }
+    if matches!(
+        norm.as_str(),
+        "dang xuat" | "dang xuat windows" | "dang xuat may" | "sign out" | "log off"
+    ) {
+        return Some(FastIntent::SystemPower {
+            action: "sign_out".into(),
+            delay_seconds: None,
+        });
+    }
+    if (norm.contains("khoi dong lai") || norm.contains("restart"))
+        && !norm.contains("chrome")
+        && !norm.contains("edge")
+        && !norm.contains("trinh duyet")
+        && !norm.contains("app")
+        && !norm.contains("ung dung")
+    {
+        return Some(FastIntent::SystemPower {
+            action: "restart".into(),
+            delay_seconds: parse_power_delay_seconds(&norm),
+        });
+    }
+    if (norm.contains("tat may") || norm.contains("shutdown")) && !norm.contains("tat tieng") {
+        return Some(FastIntent::SystemPower {
+            action: "shutdown".into(),
+            delay_seconds: parse_power_delay_seconds(&norm),
         });
     }
 
@@ -881,6 +991,63 @@ pub async fn try_execute_fast_intent(
             })
         }
 
+        FastIntent::SystemPower {
+            action,
+            delay_seconds,
+        } => {
+            let mut args = json!({ "action": action });
+            if let Some(d) = delay_seconds {
+                args["delay_seconds"] = json!(d);
+            }
+            let res = execute_tool(
+                app,
+                tool_ctx,
+                cfg.confirm_sensitive_actions,
+                "system_power",
+                &args,
+            )
+            .await;
+            if !res.ok {
+                let err = res
+                    .error
+                    .unwrap_or_else(|| "Không thực hiện được lệnh nguồn máy tính.".into());
+                let (reply, vi_subtitle) =
+                    format_reply(cfg, "禀主人，已依令取消或中止电源操作。", &err);
+                return Some(TextCommandFallbackResult {
+                    reply,
+                    vi_subtitle,
+                    tools_executed: vec!["system_power".into()],
+                    emotion: Some("gentle".into()),
+                    already_spoken: false,
+                });
+            }
+            let msg_vi = res
+                .data
+                .as_ref()
+                .and_then(|d| d.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Đã thực hiện lệnh nguồn hệ thống.")
+                .to_string();
+            let zh = match action.as_str() {
+                "lock" => "谨遵主命，已锁屏护密。",
+                "sleep" => "谨遵主命，灵机即刻小憩。",
+                "hibernate" => "谨遵主命，已进入休眠。",
+                "shutdown" => "谨遵主命，已依约定时关机。",
+                "restart" => "谨遵主命，即将重启灵机。",
+                "sign_out" => "谨遵主命，已注销当前会话。",
+                "cancel_shutdown" => "谨遵主命，已取消关机计划。",
+                _ => "谨遵主命，已执行完毕。",
+            };
+            let (reply, vi_subtitle) = format_reply(cfg, zh, &msg_vi);
+            Some(TextCommandFallbackResult {
+                reply,
+                vi_subtitle,
+                tools_executed: vec!["system_power".into()],
+                emotion: Some("focused".into()),
+                already_spoken: false,
+            })
+        }
+
         FastIntent::ShowDesktop => {
             let res = execute_tool(
                 app,
@@ -1029,6 +1196,39 @@ mod tests {
                 label_vi: "Đã mở công cụ chụp ảnh màn hình.".into(),
                 label_zh: "已开启截图工具。".into(),
             }),
+            ("Khóa màn hình", FastIntent::SystemPower {
+                action: "lock".into(),
+                delay_seconds: None,
+            }),
+            ("Cho máy ngủ", FastIntent::SystemPower {
+                action: "sleep".into(),
+                delay_seconds: None,
+            }),
+            ("Ngủ đông", FastIntent::SystemPower {
+                action: "hibernate".into(),
+                delay_seconds: None,
+            }),
+            ("Tắt máy", FastIntent::SystemPower {
+                action: "shutdown".into(),
+                delay_seconds: None,
+            }),
+            ("Khởi động lại máy", FastIntent::SystemPower {
+                action: "restart".into(),
+                delay_seconds: None,
+            }),
+            ("Hẹn 30 phút nữa tắt máy", FastIntent::SystemPower {
+                action: "shutdown".into(),
+                delay_seconds: Some(1800),
+            }),
+            ("Tắt máy sau 1 tiếng", FastIntent::SystemPower {
+                action: "shutdown".into(),
+                delay_seconds: Some(3600),
+            }),
+            ("Hủy tắt máy", FastIntent::SystemPower {
+                action: "cancel_shutdown".into(),
+                delay_seconds: None,
+            }),
+            ("Mở máy tính", FastIntent::OpenApp { app_name: "Calculator".into() }),
         ];
         for (utterance, expected) in tier1_cases {
             assert_eq!(parse_fast_intent(utterance), Some(expected), "Failed eval for: {utterance}");

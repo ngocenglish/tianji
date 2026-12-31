@@ -11,7 +11,7 @@ pub use desktop::{
     focus_youtube_window, get_cursor_pos, get_foreground_window_title, get_screen_bounds,
     is_browser_window_title, list_windows, manage_window_with_force, media_key, mouse_action,
     mouse_action_screen_px, mouse_drag_normalized, open_application, press_key_combo, set_volume,
-    shell_open, type_unicode_text, WindowInfo,
+    shell_open, system_power, type_unicode_text, WindowInfo,
 };
 pub use uia::{
     build_desktop_snapshot, uia_click_youtube_next, uia_close_browser_tab, uia_interact_element,

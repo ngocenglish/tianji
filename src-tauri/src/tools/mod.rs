@@ -1144,6 +1144,66 @@ async fn execute_tool_inner(
             }
         }
 
+        "system_power" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let delay_seconds = args
+                .get("delay_seconds")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.min(86_400) as u32);
+
+            let always_confirm = matches!(
+                action.as_str(),
+                "shutdown" | "restart" | "hibernate" | "sign_out" | "logoff"
+            );
+            let need_confirm = always_confirm || (action == "sleep" && confirm_sensitive);
+
+            if need_confirm {
+                let summary = match action.as_str() {
+                    "shutdown" => format!(
+                        "Tắt máy Windows sau {} giây (hãy lưu các tệp đang mở).",
+                        delay_seconds.unwrap_or(15)
+                    ),
+                    "restart" => format!(
+                        "Khởi động lại Windows sau {} giây.",
+                        delay_seconds.unwrap_or(15)
+                    ),
+                    "hibernate" => "Đưa máy vào chế độ ngủ đông (Hibernate).".to_string(),
+                    "sleep" => "Đưa máy vào chế độ ngủ (Sleep).".to_string(),
+                    "sign_out" | "logoff" => "Đăng xuất tài khoản Windows hiện tại.".to_string(),
+                    _ => format!("system_power({action})"),
+                };
+                let (req, rx) = ctx.safety.create_confirm_request(
+                    "Ấn Thẩm Duyệt (Nguồn Hệ Thống)",
+                    "Thiên Cơ xin xác nhận trực tiếp từ chủ nhân trước khi thực hiện thao tác nguồn này:",
+                    &summary,
+                );
+                let _ = app.emit("overlay:confirm-request", &req);
+                let approved = tokio::time::timeout(Duration::from_secs(60), rx)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or(false);
+                if !approved {
+                    return err("Chủ nhân đã từ chối hoặc hết hạn xác nhận thao tác nguồn máy tính.".into());
+                }
+            }
+
+            let act_owned = action.clone();
+            match tokio::task::spawn_blocking(move || win_native::system_power(&act_owned, delay_seconds))
+                .await
+                .map_err(|e| e.to_string())
+            {
+                Ok(Ok(v)) => ok(v),
+                Ok(Err(e)) => err(e),
+                Err(e) => err(e),
+            }
+        }
+
         "run_safe_command" => {
             let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
             match classify_command(cmd_str) {
